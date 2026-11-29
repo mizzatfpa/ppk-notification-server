@@ -67,7 +67,7 @@ Semua endpoint aksi memakai `POST` dengan header `Authorization: Bearer <Firebas
 
 Aplikasi memanggil endpoint di atas lewat `callServerAction` dengan base URL `EXPO_PUBLIC_NOTIFICATION_SERVER_URL`. Endpoint baru hanya aktif setelah worker di-deploy/di-restart; `404` berarti worker lama masih berjalan. Set `ATTENDANCE_QR_SECRET` dan `MIDTRANS_SERVER_KEY` di environment worker sebelum produksi.
 
-Midtrans saat ini memakai URL sandbox (`app.sandbox.midtrans.com` / `api.sandbox.midtrans.com`). Untuk produksi, ganti ke `app.midtrans.com` / `api.midtrans.com` dan daftarkan webhook `https://ppknotif.labserver.site/webhooks/midtrans` di Midtrans MAP.
+Midtrans saat ini memakai URL sandbox (`app.sandbox.midtrans.com` / `api.sandbox.midtrans.com`). Untuk produksi, ganti ke `app.midtrans.com` / `api.midtrans.com` dan daftarkan webhook `/webhooks/midtrans` pada host worker di Midtrans MAP.
 
 ## Script
 
