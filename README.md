@@ -56,7 +56,13 @@ curl http://localhost:8787/health
 docker compose down
 ```
 
-Endpoint `/health` menampilkan status `ready` tiap koleksi yang dipantau dan waktu terakhir antrean diproses.
+Endpoint `/health` menampilkan status `ready` tiap koleksi yang dipantau, waktu terakhir antrean diproses, dan waktu terakhir auto-close sesi dijalankan.
+
+## Aksi sesi
+
+`POST /openSession` membuka sesi dengan header `Authorization: Bearer <Firebase ID token>` dan body `{ "sessionId": "..." }`. Respons sukses `{ "ok": true, "sessionId": "..." }`; kegagalan memakai `{ "ok": false, "reason": "...", "message": "..." }` dengan `reason`: `unauthenticated`, `forbidden`, `session_not_found`, `invalid_status`, `outside_window`, atau `active_session_conflict`.
+
+Server juga menutup sesi `open` yang sudah lewat `endsAt + 10 menit` tiap `SESSION_CLOSE_INTERVAL_MS`. Sesi yang masih `scheduled` tidak ditutup otomatis.
 
 ## Cloudflare Tunnel (opsional)
 
@@ -79,6 +85,7 @@ Endpoint `/health` menampilkan status `ready` tiap koleksi yang dipantau dan wak
 
 ## Catatan
 
+- Cloud Functions **tidak dipakai** untuk membuka atau menutup sesi; `POST /openSession` dan auto-close berjalan di server ini. Notifikasi yang semula direncanakan memakai FCM juga digantikan Expo Push Service di server ini.
 - Proses harus selalu berjalan agar real-time; antrean yang tertinggal diproses saat server mulai lagi.
 - Token device dibaca dari `users/{uid}/push_tokens/{installationId}`. Token yang ditolak Expo (`DeviceNotRegistered`) dihapus hanya jika nilainya masih sama.
 - `serviceAccount.json`, `.env`, `logs/`, dan credential Cloudflare jangan di-commit.
