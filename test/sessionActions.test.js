@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  LATE_CHECK_IN_MS,
+  OPEN_EARLY_MS,
+  closeExpiredSession,
+  openSessionPatch,
+  sessionRoster,
+  toleranceForLab,
+} from "../src/sessionActions.js";
+
+const startsAtMs = Date.parse("2026-11-29T08:00:00.000Z");
+const endsAtMs = Date.parse("2026-11-29T10:00:00.000Z");
+const now = Date.parse("2026-11-29T08:30:00.000Z");
+const scheduled = {
+  id: "s1",
+  status: "scheduled",
+  labId: "lab-a",
+  assistantIds: ["asprak-1"],
+  startsAt: new Date(startsAtMs).toISOString(),
+  endsAt: new Date(endsAtMs).toISOString(),
+  startsAtMs,
+  endsAtMs,
+};
+
+test("openSessionPatch hanya membuka sesi scheduled di jendela jadwal", () => {
+  assert.deepEqual(openSessionPatch(scheduled, now), {
+    patch: {
+      status: "open",
+      openedAt: "2026-11-29T08:30:00.000Z",
+      closedAt: null,
+    },
+  });
+  assert.deepEqual(openSessionPatch(scheduled, startsAtMs - OPEN_EARLY_MS).patch, {
+    status: "open",
+    openedAt: "2026-11-29T07:45:00.000Z",
+    closedAt: null,
+  });
+  assert.deepEqual(openSessionPatch(scheduled, startsAtMs - OPEN_EARLY_MS - 1), {
+    error: "outside_window",
+  });
+  assert.deepEqual(openSessionPatch(scheduled, endsAtMs + 1), {
+    error: "outside_window",
+  });
+});
+
+test("openSessionPatch menolak sesi closed, cancelled, dan open", () => {
+  for (const status of ["closed", "cancelled", "open"]) {
+    assert.deepEqual(openSessionPatch({ ...scheduled, status }, now), {
+      error: "invalid_status",
+    });
+  }
+});
+
+test("openSessionPatch menolak konflik sesi open asprak yang sama", () => {
+  const other = {
+    ...scheduled,
+    id: "s2",
+    status: "open",
+    labId: "lab-b",
+  };
+  assert.deepEqual(openSessionPatch(scheduled, now, [other], "asprak-1"), {
+    error: "active_session_conflict",
+  });
+  assert.ok(
+    openSessionPatch(scheduled, now, [other], "asprak-2").patch,
+    "asprak lain tidak menghalangi",
+  );
+});
+
+test("closeExpiredSession menutup setelah 10 menit dari endsAt", () => {
+  const open = { ...scheduled, status: "open" };
+  assert.equal(closeExpiredSession(open, endsAtMs), null);
+  assert.equal(closeExpiredSession(open, endsAtMs + LATE_CHECK_IN_MS - 1), null);
+  assert.deepEqual(closeExpiredSession(open, endsAtMs + LATE_CHECK_IN_MS), {
+    status: "closed",
+    closedAt: "2026-11-29T10:10:00.000Z",
+  });
+  assert.equal(closeExpiredSession(scheduled, endsAtMs + LATE_CHECK_IN_MS), null);
+});
+
+test("sessionRoster dan toleranceForLab mengikuti data lab", () => {
+  assert.deepEqual(
+    sessionRoster(
+      { participantIds: ["a"], assistantIds: ["x"] },
+      "lab-a",
+      [
+        { assignmentType: "participant", labId: "lab-a", userId: "b" },
+        { assignmentType: "participant", labId: "lab-b", userId: "a" },
+        { assignmentType: "assistant", labId: "lab-a", userId: "y" },
+      ],
+    ),
+    { participantIds: ["b"], assistantIds: ["x", "y"] },
+  );
+  assert.equal(toleranceForLab({ lateToleranceMinutes: 30 }), 30);
+  assert.equal(toleranceForLab({}), 15);
+});
