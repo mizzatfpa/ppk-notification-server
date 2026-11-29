@@ -21,6 +21,8 @@ import {
   sessionRoster,
   toleranceForLab,
 } from "./sessionActions.js";
+import { settleWrite } from "./writeSettlement.js";
+import { ActionError, createBackendActions } from "./backendActions.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
 fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
@@ -68,6 +70,19 @@ admin.initializeApp({
 const db = admin.firestore();
 const { FieldValue } = admin.firestore;
 
+// QR tetap berfungsi tanpa secret tersetel, tetapi token gugur saat server
+// restart. Set ATTENDANCE_QR_SECRET di produksi agar token stabil.
+if (!process.env.ATTENDANCE_QR_SECRET) {
+  console.warn("ATTENDANCE_QR_SECRET belum disetel; memakai secret sementara.");
+}
+const actions = createBackendActions({
+  db,
+  auth: admin.auth(),
+  FieldValue,
+  qrSecret: process.env.ATTENDANCE_QR_SECRET || "ppk-qr-local-secret",
+  midtransKey: process.env.MIDTRANS_SERVER_KEY || "",
+});
+
 const jobs = db.collection("push_delivery");
 const tokenPattern = /^(Expo|Exponent)PushToken\[[A-Za-z0-9_-]+\]$/;
 const minute = 60_000;
@@ -90,8 +105,6 @@ let queueRunning = false;
 let lastQueueAt = null;
 let sessionCloseRunning = false;
 let lastSessionCloseAt = null;
-
-const ignoreExisting = (error) => (error.code === 6 ? null : error);
 
 function stampOf(change) {
   return change.type === "added"
@@ -137,16 +150,16 @@ async function enqueue(eventId, eventTime, notices, source) {
   try {
     for (const entry of inbox) {
       writes.push(
-        writer
-          .create(
+        settleWrite(
+          writer.create(
             db
               .collection("users")
               .doc(entry.uid)
               .collection("notifications")
               .doc(entry.id),
             entry.data,
-          )
-          .catch(ignoreExisting),
+          ),
+        ),
       );
     }
     if (sendUntil > Date.now()) {
@@ -159,8 +172,8 @@ async function enqueue(eventId, eventTime, notices, source) {
               .update(JSON.stringify([eventId, notice.type, uid, device.id]))
               .digest("hex");
             writes.push(
-              writer
-                .create(jobs.doc(id), {
+              settleWrite(
+                writer.create(jobs.doc(id), {
                   ...notice,
                   uid,
                   title: entry.data.title,
@@ -172,8 +185,8 @@ async function enqueue(eventId, eventTime, notices, source) {
                   sendUntil,
                   expireAt: new Date(occurredAt + 7 * day),
                   attempts: 0,
-                })
-                .catch(ignoreExisting),
+                }),
+              ),
             );
           }
         }
@@ -370,6 +383,85 @@ function readJsonBody(req) {
     });
     req.on("error", reject);
   });
+}
+
+async function verifyBearer(req) {
+  const token = /^Bearer (.+)$/.exec(req.headers.authorization || "")?.[1];
+  if (!token) {
+    throw new ActionError("Harus login.", "unauthenticated", 401);
+  }
+  try {
+    return (await admin.auth().verifyIdToken(token)).uid;
+  } catch {
+    throw new ActionError(
+      "Sesi login tidak valid. Silakan login ulang.",
+      "unauthenticated",
+      401,
+    );
+  }
+}
+
+const ACTION_PATHS = {
+  "/changeLabAssignment": "changeLabAssignment",
+  "/createFineCheckout": "createFineCheckout",
+  "/deleteLabSafely": "deleteLabSafely",
+  "/getLabSessionRoster": "getLabSessionRoster",
+  "/importLab": "importLab",
+  "/issueAttendanceQr": "issueAttendanceQr",
+  "/resolveStudentByEmail": "resolveStudentByEmail",
+  "/submitQrCheckIn": "submitQrCheckIn",
+};
+
+async function handleAction(req, res, name) {
+  try {
+    const uid = await verifyBearer(req);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      throw new ActionError(
+        "Isi permintaan tidak valid.",
+        "invalid_argument",
+        400,
+      );
+    }
+    const data = await actions[name](uid, body);
+    sendJson(res, 200, { ok: true, data });
+  } catch (error) {
+    if (error instanceof ActionError) {
+      sendJson(res, error.status, {
+        ok: false,
+        reason: error.reason,
+        message: error.message,
+      });
+      return;
+    }
+    console.error(`[action] ${name} error`, error);
+    sendJson(res, 500, {
+      ok: false,
+      reason: "unknown_error",
+      message: "Permintaan tidak dapat diproses.",
+    });
+  }
+}
+
+async function handleMidtransWebhook(req, res) {
+  try {
+    const body = await readJsonBody(req);
+    const result = await actions.midtransWebhook(body);
+    sendJson(res, result.status, result.body);
+  } catch (error) {
+    if (error instanceof ActionError) {
+      sendJson(res, error.status, {
+        ok: false,
+        reason: error.reason,
+        message: error.message,
+      });
+      return;
+    }
+    console.error("[midtrans] webhook error", error);
+    sendJson(res, 500, { ok: false, reason: "unknown_error" });
+  }
 }
 
 async function handleOpenSession(req, res) {
@@ -648,6 +740,15 @@ const server = http.createServer((req, res) => {
           });
         }
       }
+      return;
+    }
+    if (pathname === "/webhooks/midtrans" && req.method === "POST") {
+      await handleMidtransWebhook(req, res);
+      return;
+    }
+    const action = ACTION_PATHS[pathname];
+    if (action && req.method === "POST") {
+      await handleAction(req, res, action);
       return;
     }
     res.writeHead(404);
