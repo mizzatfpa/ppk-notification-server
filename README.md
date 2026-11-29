@@ -2,17 +2,19 @@
 
 Server notifikasi PPK berbasis Node.js (tanpa Firebase Cloud Functions/Blaze dan tanpa FCM SDK). Server mengawasi perubahan Firestore, menulis inbox `users/{uid}/notifications`, mengantre pengiriman di `push_delivery`, lalu mengirim lewat Expo Push Service. Antrean diproses ulang untuk retry dan pengecekan receipt.
 
+Server ini juga melayani seluruh aksi aplikasi yang sebelumnya memakai Cloud Functions: buka sesi, QR presensi, penempatan lab, checkout denda, dan rekap presensi Aslab. Aplikasi memanggilnya dengan Firebase ID token; tidak ada klien yang menulis dokumen terlindungi langsung.
+
 ## Trigger
 
-| Kejadian | Dokumen | Perubahan |
-| --- | --- | --- |
-| `session_scheduled` | `sessions/{id}` | dokumen baru dengan status `scheduled` |
-| `session_opened` | `sessions/{id}` | `scheduled` → `open` |
-| `schedule_changed` | `sessions/{id}` | `startsAt`, `endsAt`, `lab`, atau `labId` berubah |
-| `leave_decided` | `leave_requests/{id}` | `pending` → `approved`/`rejected` |
-| `fine_issued` | `fines/{id}` | dokumen denda baru dengan status `unpaid` |
-| `payment_success` | `payment_transactions/{id}` | status menjadi `success` |
-| `payment_failed` | `payment_transactions/{id}` | status menjadi `failed` |
+| Kejadian            | Dokumen                     | Perubahan                                         |
+| ------------------- | --------------------------- | ------------------------------------------------- |
+| `session_scheduled` | `sessions/{id}`             | dokumen baru dengan status `scheduled`            |
+| `session_opened`    | `sessions/{id}`             | `scheduled` → `open`                              |
+| `schedule_changed`  | `sessions/{id}`             | `startsAt`, `endsAt`, `lab`, atau `labId` berubah |
+| `leave_decided`     | `leave_requests/{id}`       | `pending` → `approved`/`rejected`                 |
+| `fine_issued`       | `fines/{id}`                | dokumen denda baru dengan status `unpaid`         |
+| `payment_success`   | `payment_transactions/{id}` | status menjadi `success`                          |
+| `payment_failed`    | `payment_transactions/{id}` | status menjadi `failed`                           |
 
 Inbox selalu ditulis untuk semua kejadian di atas, walau push sudah lewat jendela 60 menit atau perangkat tidak punya token. ID dokumen inbox dan antrean deterministik, jadi pemicu yang diulang tidak membuat notifikasi ganda.
 
@@ -20,7 +22,8 @@ Inbox selalu ditulis untuk semua kejadian di atas, walau push sudah lewat jendel
 
 ```bash
 cp .env.example .env
-# isi .env: EXPO_PUSH_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS, dan TUNNEL_TOKEN bila perlu
+# isi .env: EXPO_PUSH_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS,
+# ATTENDANCE_QR_SECRET, MIDTRANS_SERVER_KEY, dan TUNNEL_TOKEN bila perlu
 # taruh serviceAccount.json di root repo (jangan commit)
 chmod +x scripts/*.sh
 ./scripts/setup.sh
@@ -28,21 +31,48 @@ chmod +x scripts/*.sh
 
 Variabel lingkungan:
 
-| Nama | Wajib | Keterangan |
-| --- | --- | --- |
-| `GOOGLE_APPLICATION_CREDENTIALS` | ya | path ke file service account Firebase Admin |
-| `EXPO_PUSH_ACCESS_TOKEN` | ya | token akses Expo Push Service |
-| `PORT` | tidak | default `8787` untuk endpoint `/health` |
-| `LOG_FILE` | tidak | default `./logs/server.log` |
-| `QUEUE_INTERVAL_MS` | tidak | interval pemrosesan antrean, default `60000` |
-| `TUNNEL_TOKEN` | tidak | dipakai profile Cloudflare Tunnel |
+| Nama                             | Wajib          | Keterangan                                                                                      |
+| -------------------------------- | -------------- | ----------------------------------------------------------------------------------------------- |
+| `GOOGLE_APPLICATION_CREDENTIALS` | ya             | path ke file service account Firebase Admin                                                     |
+| `EXPO_PUSH_ACCESS_TOKEN`         | ya             | token akses Expo Push Service                                                                   |
+| `PORT`                           | tidak          | default `8787` untuk endpoint `/health`                                                         |
+| `LOG_FILE`                       | tidak          | default `./logs/server.log`                                                                     |
+| `QUEUE_INTERVAL_MS`              | tidak          | interval pemrosesan antrean, default `60000`                                                    |
+| `SESSION_CLOSE_INTERVAL_MS`      | tidak          | interval auto-close sesi `open` setelah `endsAt + 10 menit`, default `60000`                    |
+| `ATTENDANCE_QR_SECRET`           | ya di produksi | rahasia HMAC QR presensi; tanpanya worker memakai secret sementara dan token gugur saat restart |
+| `MIDTRANS_SERVER_KEY`            | ya untuk denda | kunci server Midtrans untuk checkout dan verifikasi webhook                                     |
+| `TUNNEL_TOKEN`                   | tidak          | dipakai profile Cloudflare Tunnel                                                               |
 
 Aktifkan Firestore TTL pada field `expireAt` koleksi `push_delivery` agar riwayat antrean dibersihkan otomatis (7 hari setelah kejadian).
+
+## Endpoint HTTP
+
+Semua endpoint aksi memakai `POST` dengan header `Authorization: Bearer <Firebase ID token>` dan body JSON. Respons sukses `{ "ok": true, "data": ... }`; kegagalan `{ "ok": false, "reason": "...", "message": "..." }`. Worker memverifikasi token, peran, dan cakupan data (mis. `managedCourseIds` untuk Aslab) sebelum menulis.
+
+| Endpoint                            | Kegunaan                                                            |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| `GET /health`                       | Status listener, antrean, dan auto-close sesi                       |
+| `POST /openSession`                 | Membuka sesi; jendela `startsAt - 15 menit` sampai `endsAt`         |
+| `POST /issueAttendanceQr`           | Membuat QR presensi HMAC dengan slot 30 detik                       |
+| `POST /submitQrCheckIn`             | Memverifikasi QR, jendela sesi, izin, dan geofence                  |
+| `POST /getLabSessionRoster`         | Rekap presensi per sesi                                             |
+| `POST /resolveStudentByEmail`       | Mencari praktikan untuk penempatan lab                              |
+| `POST /importLab`                   | Mengimpor laboratorium beserta penempatan peserta                   |
+| `POST /changeLabAssignment`         | Menambah atau memindahkan penempatan lab                            |
+| `POST /deleteLabSafely`             | Menghapus lab yang belum dipakai                                    |
+| `POST /createFineCheckout`          | Membuat transaksi denda Midtrans                                    |
+| `POST /webhooks/midtrans`           | Menerima notifikasi pembayaran (dipanggil Midtrans, bukan aplikasi) |
+| `POST /getAslabAttendanceAnalytics` | Rekap presensi lintas mata kuliah yang dikelola Aslab               |
+| `POST /getAslabAttendanceRoster`    | Daftar presensi per sesi untuk Aslab                                |
+
+Aplikasi memanggil endpoint di atas lewat `callServerAction` dengan base URL `EXPO_PUBLIC_NOTIFICATION_SERVER_URL`. Endpoint baru hanya aktif setelah worker di-deploy/di-restart; `404` berarti worker lama masih berjalan. Set `ATTENDANCE_QR_SECRET` dan `MIDTRANS_SERVER_KEY` di environment worker sebelum produksi.
+
+Midtrans saat ini memakai URL sandbox (`app.sandbox.midtrans.com` / `api.sandbox.midtrans.com`). Untuk produksi, ganti ke `app.midtrans.com` / `api.midtrans.com` dan daftarkan webhook `https://ppknotif.labserver.site/webhooks/midtrans` di Midtrans MAP.
 
 ## Script
 
 - `npm run check` — pemeriksaan sintaks sumber.
-- `npm test` — tes pembentuk event, inbox, dan pesan push.
+- `npm test` — tes pembentuk event/inbox/push, aturan QR dan Midtrans, agregasi Aslab, aksi sesi, dan penulisan antrean.
 - `./scripts/setup.sh` — auto setup: buat `.env` jika belum ada, cek file wajib, build+start.
 - `./scripts/start.sh` — start server (`--tunnel` untuk ikut jalankan Cloudflare Tunnel).
 - `./scripts/stop.sh` — stop semua service termasuk tunnel.
@@ -85,7 +115,7 @@ Server juga menutup sesi `open` yang sudah lewat `endsAt + 10 menit` tiap `SESSI
 
 ## Catatan
 
-- Cloud Functions **tidak dipakai** untuk membuka atau menutup sesi; `POST /openSession` dan auto-close berjalan di server ini. Notifikasi yang semula direncanakan memakai FCM juga digantikan Expo Push Service di server ini.
+- Cloud Functions **tidak dipakai** lagi oleh aplikasi: buka/tutup sesi, QR presensi, penempatan lab, checkout denda, dan rekap Aslab berjalan di server ini. Notifikasi yang semula direncanakan memakai FCM juga digantikan Expo Push Service di server ini.
 - Proses harus selalu berjalan agar real-time; antrean yang tertinggal diproses saat server mulai lagi.
 - Token device dibaca dari `users/{uid}/push_tokens/{installationId}`. Token yang ditolak Expo (`DeviceNotRegistered`) dihapus hanya jika nilainya masih sama.
 - `serviceAccount.json`, `.env`, `logs/`, dan credential Cloudflare jangan di-commit.
