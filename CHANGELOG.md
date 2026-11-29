@@ -1,0 +1,16 @@
+# Changelog
+
+Perubahan penting pada worker notifikasi dan aksi backend dicatat di sini. Entri terbaru diletakkan paling atas.
+
+## [Unreleased]
+
+- **Rekap presensi Aslab (#3)**: `POST /getAslabAttendanceAnalytics` dan `POST /getAslabAttendanceRoster` menyajikan ringkasan lintas mata kuliah untuk dashboard Aslab. Data `attendance` dibaca lewat Admin SDK karena aturan Firestore melarang Aslab membacanya langsung; peran `lab_assistant` dan cakupan `managedCourseIds` diverifikasi di server. Agregasi murni berada di `src/aslabAnalyticsRules.js`.
+- **Aksi aplikasi tanpa Cloud Functions (#2)**: sepuluh endpoint HTTP baru menggantikan `httpsCallable` untuk QR presensi dan check-in, rekap sesi, pencarian praktikan, impor/penempatan/penghapusan lab, serta checkout dan webhook Midtrans. Semua aksi memakai Firebase ID token dan terdiri dari transaksi Admin SDK; daftar endpoint ada di `README.md`. QR memakai HMAC dengan slot 30 detik dan diverifikasi ulang saat check-in.
+- **Buka sesi dan auto-close (#1)**: `POST /openSession` membuka sesi dalam jendela `startsAt - 15 menit` sampai `endsAt`. Worker menutup sesi `open` otomatis setelah `endsAt + 10 menit`; aturan murni ada di `src/sessionActions.js`.
+- **Worker notifikasi**: trigger `session_scheduled`, `session_opened`, `schedule_changed`, `leave_decided`, `fine_issued`, `payment_success`, dan `payment_failed` menulis inbox `users/{uid}/notifications` dan antrean `push_delivery` dengan ID deterministik, lalu mengirim lewat Expo Push Service. Retry, receipt, dan TTL `expireAt` 7 hari ditangani worker tanpa FCM SDK.
+- **Konfigurasi lingkungan**: `ATTENDANCE_QR_SECRET`, `MIDTRANS_SERVER_KEY`, dan `SESSION_CLOSE_INTERVAL_MS` ditambahkan ke `.env.example`. Tanpa `ATTENDANCE_QR_SECRET`, worker memakai secret sementara yang membuat token QR gugur saat restart; tanpa `MIDTRANS_SERVER_KEY`, checkout dan webhook mengembalikan `server_not_configured`. Nilai rahasia tidak boleh di-commit.
+
+## Verifikasi
+
+- `npm run check` — pemeriksaan sintaks seluruh sumber.
+- `npm test` — tes event/inbox/push, aturan QR dan Midtrans, agregasi Aslab, aksi sesi, dan penulisan antrean.
