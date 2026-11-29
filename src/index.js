@@ -21,6 +21,7 @@ import {
   sessionRoster,
   toleranceForLab,
 } from "./sessionActions.js";
+import { settleWrite } from "./writeSettlement.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
 fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
@@ -91,8 +92,6 @@ let lastQueueAt = null;
 let sessionCloseRunning = false;
 let lastSessionCloseAt = null;
 
-const ignoreExisting = (error) => (error.code === 6 ? null : error);
-
 function stampOf(change) {
   return change.type === "added"
     ? change.doc.createTime
@@ -137,16 +136,16 @@ async function enqueue(eventId, eventTime, notices, source) {
   try {
     for (const entry of inbox) {
       writes.push(
-        writer
-          .create(
+        settleWrite(
+          writer.create(
             db
               .collection("users")
               .doc(entry.uid)
               .collection("notifications")
               .doc(entry.id),
             entry.data,
-          )
-          .catch(ignoreExisting),
+          ),
+        ),
       );
     }
     if (sendUntil > Date.now()) {
@@ -159,8 +158,8 @@ async function enqueue(eventId, eventTime, notices, source) {
               .update(JSON.stringify([eventId, notice.type, uid, device.id]))
               .digest("hex");
             writes.push(
-              writer
-                .create(jobs.doc(id), {
+              settleWrite(
+                writer.create(jobs.doc(id), {
                   ...notice,
                   uid,
                   title: entry.data.title,
@@ -172,8 +171,8 @@ async function enqueue(eventId, eventTime, notices, source) {
                   sendUntil,
                   expireAt: new Date(occurredAt + 7 * day),
                   attempts: 0,
-                })
-                .catch(ignoreExisting),
+                }),
+              ),
             );
           }
         }
