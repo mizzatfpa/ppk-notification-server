@@ -14,6 +14,13 @@ import {
   sessionCreatedEvents,
   sessionEvents,
 } from "./pushEvents.js";
+import {
+  LATE_CHECK_IN_MS,
+  closeExpiredSession,
+  openSessionPatch,
+  sessionRoster,
+  toleranceForLab,
+} from "./sessionActions.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
 fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
@@ -67,6 +74,9 @@ const minute = 60_000;
 const day = 24 * minute;
 const sendWindow = 60 * minute;
 const queueInterval = Number(process.env.QUEUE_INTERVAL_MS || minute);
+const sessionCloseInterval = Number(
+  process.env.SESSION_CLOSE_INTERVAL_MS || minute,
+);
 const previous = {
   sessions: new Map(),
   leave_requests: new Map(),
@@ -78,6 +88,8 @@ const ready = Object.fromEntries(
 );
 let queueRunning = false;
 let lastQueueAt = null;
+let sessionCloseRunning = false;
+let lastSessionCloseAt = null;
 
 const ignoreExisting = (error) => (error.code === 6 ? null : error);
 
@@ -320,6 +332,196 @@ async function processQueue() {
   }
 }
 
+const openFailureMessages = {
+  session_not_found: "Sesi tidak ditemukan.",
+  invalid_status: "Hanya sesi terjadwal yang bisa dibuka.",
+  outside_window:
+    "Sesi hanya bisa dibuka mulai 15 menit sebelum jadwal sampai waktu selesai.",
+  active_session_conflict:
+    "Asprak sudah memiliki sesi terbuka. Tutup sesi tersebut sebelum membuka sesi ini.",
+  forbidden: "Kamu bukan asisten pada sesi ini.",
+};
+
+function openFailureStatus(reason) {
+  if (reason === "session_not_found") return 404;
+  if (reason === "forbidden" || reason === "unauthenticated") return 403;
+  return 409;
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 16_384) reject(new Error("body_too_large"));
+    });
+    req.on("end", () => {
+      if (raw.length > 16_384) return;
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error("invalid_json"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+async function handleOpenSession(req, res) {
+  const authorization = req.headers.authorization || "";
+  const token = /^Bearer (.+)$/.exec(authorization)?.[1];
+  if (!token) {
+    sendJson(res, 401, {
+      ok: false,
+      reason: "unauthenticated",
+      message: "Harus login.",
+    });
+    return;
+  }
+
+  let uid;
+  try {
+    uid = (await admin.auth().verifyIdToken(token)).uid;
+  } catch {
+    sendJson(res, 401, {
+      ok: false,
+      reason: "unauthenticated",
+      message: "Sesi login tidak valid. Silakan login ulang.",
+    });
+    return;
+  }
+
+  const caller = await db.collection("users").doc(uid).get();
+  const role = caller.exists ? caller.get("role") : null;
+  if (role !== "assistant" && role !== "lab_assistant") {
+    sendJson(res, 403, {
+      ok: false,
+      reason: "forbidden",
+      message: "Hanya asisten sesi yang bisa membuka sesi.",
+    });
+    return;
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch {
+    sendJson(res, 400, {
+      ok: false,
+      reason: "invalid_argument",
+      message: "Isi permintaan tidak valid.",
+    });
+    return;
+  }
+  const sessionId =
+    typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+    sendJson(res, 400, {
+      ok: false,
+      reason: "invalid_argument",
+      message: "sessionId tidak valid.",
+    });
+    return;
+  }
+
+  const result = await db.runTransaction(async (transaction) => {
+    const sessionRef = db.collection("sessions").doc(sessionId);
+    const snap = await transaction.get(sessionRef);
+    if (!snap.exists) return { error: "session_not_found" };
+    const session = { id: snap.id, ...snap.data() };
+    if (!(session.assistantIds || []).includes(uid)) {
+      return { error: "forbidden" };
+    }
+
+    const labSnap = session.labId
+      ? await transaction.get(db.collection("labs").doc(session.labId))
+      : null;
+    const lab = labSnap?.exists ? labSnap.data() : undefined;
+    const courseId =
+      typeof lab?.courseId === "string" ? lab.courseId.trim() : "";
+    let roster = {};
+    if (session.status === "scheduled" && courseId) {
+      const assignments = await transaction.get(
+        db.collection("labAssignments").where("courseId", "==", courseId),
+      );
+      roster = sessionRoster(
+        session,
+        session.labId,
+        assignments.docs.map((doc) => doc.data()),
+      );
+    }
+    Object.assign(session, roster);
+
+    const openSnap = await transaction.get(
+      db.collection("sessions").where("status", "==", "open"),
+    );
+    const openSessions = openSnap.docs.map((doc) => ({
+      id: doc.id,
+      ...doc.data(),
+    }));
+    const outcome = openSessionPatch(session, Date.now(), openSessions, uid);
+    if (outcome.error) return outcome;
+
+    const patch = { ...outcome.patch, ...roster };
+    if (
+      !Number.isInteger(session.toleranceMinutes) ||
+      session.toleranceMinutes < 0 ||
+      session.toleranceMinutes > 120
+    ) {
+      patch.toleranceMinutes = toleranceForLab(lab);
+    }
+    transaction.update(sessionRef, patch);
+    return outcome;
+  });
+
+  if (result.error) {
+    const reason = result.error;
+    sendJson(res, openFailureStatus(reason), {
+      ok: false,
+      reason,
+      message: openFailureMessages[reason] ?? "Sesi tidak dapat dibuka.",
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, sessionId });
+}
+
+/** Tutup sesi open yang sudah melewati endsAt + toleransi 10 menit. */
+async function closeExpiredSessions() {
+  if (sessionCloseRunning) return;
+  sessionCloseRunning = true;
+  try {
+    const threshold = new Date(Date.now() - LATE_CHECK_IN_MS).toISOString();
+    const snap = await db
+      .collection("sessions")
+      .where("endsAt", "<=", threshold)
+      .limit(100)
+      .get();
+    let closed = 0;
+    for (const doc of snap.docs) {
+      const didClose = await db.runTransaction(async (transaction) => {
+        const fresh = await transaction.get(doc.ref);
+        const patch = closeExpiredSession(fresh.data(), Date.now());
+        if (!patch) return false;
+        transaction.update(doc.ref, patch);
+        return true;
+      });
+      if (didClose) closed += 1;
+    }
+    lastSessionCloseAt = new Date().toISOString();
+    if (closed) console.log(`[session] ditutup otomatis: ${closed}`);
+  } catch (err) {
+    console.error("[session] auto-close error", err);
+  } finally {
+    sessionCloseRunning = false;
+  }
+}
+
 const handlers = {
   sessions: {
     added: (after, id) => ({
@@ -409,32 +611,55 @@ function watchCollection(name) {
 const unsubs = Object.keys(handlers).map(watchCollection);
 const queueTimer = setInterval(() => void processQueue(), queueInterval);
 queueTimer.unref();
+const sessionCloseTimer = setInterval(
+  () => void closeExpiredSessions(),
+  sessionCloseInterval,
+);
+sessionCloseTimer.unref();
 void processQueue();
+void closeExpiredSessions();
 
 const port = Number(process.env.PORT || 8787);
 const server = http.createServer((req, res) => {
-  if (req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
+  void (async () => {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (pathname === "/health" && req.method === "GET") {
+      sendJson(res, 200, {
         ok: true,
         ready,
         watched: Object.fromEntries(
           Object.entries(previous).map(([name, map]) => [name, map.size]),
         ),
         lastQueueAt,
-      }),
-    );
-    return;
-  }
-  res.writeHead(404);
-  res.end();
+        lastSessionCloseAt,
+      });
+      return;
+    }
+    if (pathname === "/openSession" && req.method === "POST") {
+      try {
+        await handleOpenSession(req, res);
+      } catch (err) {
+        console.error("[session] open error", err);
+        if (!res.headersSent) {
+          sendJson(res, 500, {
+            ok: false,
+            reason: "unknown_error",
+            message: "Sesi tidak dapat dibuka.",
+          });
+        }
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  })();
 });
 server.listen(port, () => console.log(`[health] listening on :${port}`));
 
 function shutdown() {
   console.log("Shutting down...");
   clearInterval(queueTimer);
+  clearInterval(sessionCloseTimer);
   unsubs.forEach((unsubscribe) => unsubscribe());
   server.close(() => process.exit(0));
 }
