@@ -1,4 +1,8 @@
 import {
+  buildAslabAnalytics,
+  buildAslabRoster,
+} from "./aslabAnalyticsRules.js";
+import {
   SESSION_ID_PATTERN,
   digest,
   finiteOrNull,
@@ -57,6 +61,30 @@ const docId = (value) => {
   return id;
 };
 
+/** Firestore membatasi filter `in` sampai 30 nilai. */
+function chunk(values, size = 30) {
+  const groups = [];
+  for (let i = 0; i < values.length; i += size) {
+    groups.push(values.slice(i, i + size));
+  }
+  return groups;
+}
+
+const withId = (doc) => ({ id: doc.id, ...doc.data() });
+
+async function readByField(ref, field, ids) {
+  const snapshots = await Promise.all(
+    chunk([...new Set(ids)].filter(Boolean)).map((idsChunk) =>
+      ref.where(field, "in", idsChunk).get(),
+    ),
+  );
+  return snapshots.flatMap((snap) => snap.docs.map(withId));
+}
+
+function uniqueById(items) {
+  return [...new Map(items.map((item) => [item.id, item])).values()];
+}
+
 const qrFailureMessages = {
   invalid_qr: "Kode QR tidak valid atau sudah kedaluwarsa. Silakan scan ulang.",
   session_not_found: "Sesi tidak ditemukan.",
@@ -100,6 +128,15 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
     const role = snap.exists ? snap.get("role") : null;
     if (!roles.includes(role)) fail("permission-denied", message);
     return role;
+  }
+
+  async function requireAslab(uid) {
+    const snap = await users.doc(uid).get();
+    const actor = snap.exists ? { uid, ...snap.data() } : null;
+    if (actor?.role !== "lab_assistant") {
+      fail("permission-denied", "Hanya Aslab yang dapat melihat rekap ini.");
+    }
+    return actor;
   }
 
   function requireCourse(actor, courseId) {
@@ -783,10 +820,112 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
     return { status: 200, body: { ok: true } };
   }
 
+  /**
+   * Rekap presensi untuk seluruh mata kuliah yang dikelola Aslab. Dokumen
+   * attendance tidak bisa dibaca klien karena aturan Firestore membatasi
+   * aksesnya ke asprak penanggung jawab sesi (#85).
+   */
+  async function getAslabAttendanceAnalytics(uid, body) {
+    const actor = await requireAslab(uid);
+    const courseIds = [...new Set(values(body?.courseIds).map(text))].filter(
+      Boolean,
+    );
+    const managed = values(actor.managedCourseIds);
+    if (!courseIds.length || courseIds.some((id) => !managed.includes(id))) {
+      fail("permission-denied", "Mata kuliah di luar cakupan Aslab.");
+    }
+
+    const fromIso = text(body?.fromIso);
+    const toIso = text(body?.toIso);
+    const from = Date.parse(fromIso);
+    const to = Date.parse(toIso);
+    const MAX_RANGE_MS = 40 * 24 * 60 * 60 * 1000;
+    if (
+      !Number.isFinite(from) ||
+      !Number.isFinite(to) ||
+      from >= to ||
+      to - from > MAX_RANGE_MS
+    ) {
+      fail("invalid-argument", "Rentang periode tidak valid.");
+    }
+
+    const sessionSnapshots = await Promise.all(
+      chunk(courseIds).map((valuesChunk) =>
+        sessions
+          .where("courseCode", "in", valuesChunk)
+          .where("startsAt", ">=", fromIso)
+          .where("startsAt", "<", toIso)
+          .get(),
+      ),
+    );
+    const sessionList = uniqueById(
+      sessionSnapshots.flatMap((snap) => snap.docs.map(withId)),
+    );
+    const sessionIds = sessionList.map((item) => item.id);
+    const [attendanceList, leaveList, labList, classList] = await Promise.all([
+      readByField(attendance, "sessionId", sessionIds),
+      readByField(leaveRequests, "sessionId", sessionIds),
+      readByField(labs, "courseId", courseIds),
+      readByField(classes, "courseCode", courseIds),
+    ]);
+
+    return buildAslabAnalytics({
+      sessions: sessionList,
+      attendance: attendanceList,
+      leaves: leaveList,
+      labs: labList,
+      classes: classList,
+      range: { start: fromIso, end: toIso },
+    });
+  }
+
+  async function getAslabAttendanceRoster(uid, body) {
+    const actor = await requireAslab(uid);
+    const sessionId = docId(body?.sessionId);
+    const snap = await sessions.doc(sessionId).get();
+    if (!snap.exists) fail("not-found", "Sesi tidak ditemukan.");
+    const sessionData = withId(snap);
+
+    let courseCode = text(sessionData.courseCode);
+    if (!courseCode && sessionData.classId) {
+      const classSnap = await classes.doc(docId(sessionData.classId)).get();
+      if (classSnap.exists) courseCode = text(classSnap.get("courseCode"));
+    }
+    if (!courseCode && sessionData.labId) {
+      const labSnap = await labs.doc(docId(sessionData.labId)).get();
+      if (labSnap.exists) courseCode = text(labSnap.get("courseId"));
+    }
+    requireCourse(actor, courseCode);
+
+    const [attendanceSnap, leaveSnap] = await Promise.all([
+      attendance.where("sessionId", "==", sessionId).get(),
+      leaveRequests.where("sessionId", "==", sessionId).get(),
+    ]);
+    const recap = buildAslabRoster({
+      session: sessionData,
+      attendees: attendanceSnap.docs.map(withId),
+      leaves: leaveSnap.docs.map(withId),
+    });
+    return {
+      session: {
+        id: sessionId,
+        courseName: text(sessionData.courseName),
+        groupName: text(sessionData.groupName),
+        lab: text(sessionData.lab),
+        startsAt: text(sessionData.startsAt),
+        endsAt: text(sessionData.endsAt),
+        status: text(sessionData.status),
+      },
+      ...recap,
+    };
+  }
+
   return {
     changeLabAssignment,
     createFineCheckout,
     deleteLabSafely,
+    getAslabAttendanceAnalytics,
+    getAslabAttendanceRoster,
     getLabSessionRoster,
     importLab,
     issueAttendanceQr,
