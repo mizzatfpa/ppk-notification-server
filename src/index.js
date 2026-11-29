@@ -405,6 +405,8 @@ const ACTION_PATHS = {
   "/changeLabAssignment": "changeLabAssignment",
   "/createFineCheckout": "createFineCheckout",
   "/deleteLabSafely": "deleteLabSafely",
+  "/getAslabAttendanceAnalytics": "getAslabAttendanceAnalytics",
+  "/getAslabAttendanceRoster": "getAslabAttendanceRoster",
   "/getLabSessionRoster": "getLabSessionRoster",
   "/importLab": "importLab",
   "/issueAttendanceQr": "issueAttendanceQr",
