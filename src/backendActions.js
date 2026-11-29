@@ -127,7 +127,7 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
     return { ref, lab };
   }
 
-  async function resolveUser(identifier, role) {
+  async function resolveUser(tx, identifier, role) {
     const value = text(identifier);
     if (!value || value.length > 254) {
       fail("invalid-argument", "Masukkan email atau NIM yang valid.");
@@ -145,17 +145,18 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
         }
         throw error;
       }
-      const profile = await users.doc(account.uid).get();
+      const profile = await tx.get(users.doc(account.uid));
       if (account.disabled || profile.get("role") !== role) {
         fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
       }
       return profile;
     }
-    const snap = await users
-      .where("nim", "==", value.toUpperCase())
-      .where("role", "==", role)
-      .limit(2)
-      .get();
+    const snap = await tx.get(
+      users
+        .where("nim", "==", value.toUpperCase())
+        .where("role", "==", role)
+        .limit(2),
+    );
     if (snap.empty) {
       fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
     }
@@ -473,7 +474,7 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
           "Pemindahan hanya berlaku dalam mata kuliah yang sama.",
         );
       }
-      const user = await resolveUser(identifier, role);
+      const user = await resolveUser(tx, identifier, role);
       const ref = assignments.doc(
         digest(kind, kind === "assistant" ? labId : lab.courseId, user.id),
       );
