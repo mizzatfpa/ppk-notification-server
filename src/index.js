@@ -796,6 +796,29 @@ const watchedQueries = {
   fines: () => db.collection("fines").where("status", "==", "unpaid"),
 };
 
+/** Perbarui cache satu dokumen lalu kirim notifikasi dari handler-nya. */
+async function applyChange(name, map, change) {
+  const id = change.doc.id;
+  const after = change.doc.data();
+  const before = map.get(id);
+  if (change.type === "removed") map.delete(id);
+  else map.set(id, after);
+
+  // Handler bisa async (membaca dokumen lain), jadi hasilnya selalu ditunggu.
+  let result;
+  if (change.type === "added") {
+    if (!isNewDocument(change)) return;
+    result = await handlers[name].added?.(after, id);
+  } else if (!before) {
+    return;
+  } else if (change.type === "removed") {
+    result = await handlers[name].removed?.(before, after ?? {}, id);
+  } else {
+    result = await handlers[name].modified?.(before, after, id);
+  }
+  await emitNotices(name, result, change);
+}
+
 function watchCollection(name) {
   const map = previous[name];
   return watchedQueries[name]().onSnapshot(
@@ -807,35 +830,12 @@ function watchCollection(name) {
         return;
       }
 
+      // Satu perubahan yang gagal tidak boleh menghentikan sisa snapshot.
       for (const change of snap.docChanges()) {
-        const id = change.doc.id;
-        const after = change.doc.data();
-        if (change.type === "added") {
-          map.set(id, after);
-          if (!isNewDocument(change)) continue;
-          await emitNotices(name, handlers[name].added?.(after, id), change);
-          continue;
-        }
-        if (change.type === "removed") {
-          const before = map.get(id);
-          map.delete(id);
-          if (!before) continue;
-          await emitNotices(
-            name,
-            await handlers[name].removed?.(before, after ?? {}, id),
-            change,
-          );
-          continue;
-        }
-        if (change.type === "modified") {
-          const before = map.get(id);
-          map.set(id, after);
-          if (!before) continue;
-          await emitNotices(
-            name,
-            await handlers[name].modified?.(before, after, id),
-            change,
-          );
+        try {
+          await applyChange(name, map, change);
+        } catch (err) {
+          console.error(`[watch] ${name}/${change.doc.id} ${change.type} gagal`, err);
         }
       }
     },
