@@ -96,9 +96,26 @@ export function sessionRoster(session, labId, assignments) {
   };
 }
 
-export function toleranceForLab(lab) {
-  const minutes = lab?.lateToleranceMinutes;
-  return Number.isInteger(minutes) && minutes >= 0 && minutes <= 120
-    ? minutes
-    : 15;
+export const DEFAULT_TOLERANCE_MINUTES = 15;
+export const MAX_TOLERANCE_MINUTES = 30;
+
+/** Toleransi kelas yang sah: bilangan bulat 0-30, selain itu default 15. */
+export function classToleranceMinutes(value) {
+  return Number.isInteger(value) && value >= 0 && value <= MAX_TOLERANCE_MINUTES
+    ? value
+    : DEFAULT_TOLERANCE_MINUTES;
+}
+
+/**
+ * Batas tepat waktu = (yang lebih akhir antara jam jadwal dan jam sesi
+ * dibuka) + toleransi (proses bisnis asumsi 26).
+ */
+export function onTimeDeadlineMs(session) {
+  const starts =
+    typeof session.startsAtMs === "number"
+      ? session.startsAtMs
+      : Date.parse(session.startsAt);
+  const opened = session.openedAt ? Date.parse(session.openedAt) : Number.NaN;
+  const base = Number.isFinite(opened) ? Math.max(starts, opened) : starts;
+  return base + classToleranceMinutes(session.toleranceMinutes) * 60_000;
 }

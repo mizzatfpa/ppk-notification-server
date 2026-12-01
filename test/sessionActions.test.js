@@ -7,7 +7,8 @@ import {
   dueSessionIds,
   openSessionPatch,
   sessionRoster,
-  toleranceForLab,
+  classToleranceMinutes,
+  onTimeDeadlineMs,
 } from "../src/sessionActions.js";
 
 const startsAtMs = Date.parse("2026-11-29T08:00:00.000Z");
@@ -97,7 +98,7 @@ test("dueSessionIds hanya memilih sesi open yang lewat batas tutup", () => {
   assert.deepEqual(dueSessionIds([], endsAtMs + LATE_CHECK_IN_MS), []);
 });
 
-test("sessionRoster dan toleranceForLab mengikuti data lab", () => {
+test("sessionRoster mengikuti penempatan lab", () => {
   assert.deepEqual(
     sessionRoster(
       { participantIds: ["a"], assistantIds: ["x"] },
@@ -110,6 +111,40 @@ test("sessionRoster dan toleranceForLab mengikuti data lab", () => {
     ),
     { participantIds: ["b"], assistantIds: ["x", "y"] },
   );
-  assert.equal(toleranceForLab({ lateToleranceMinutes: 30 }), 30);
-  assert.equal(toleranceForLab({}), 15);
+});
+
+test("classToleranceMinutes: bilangan bulat 0-30, selain itu 15", () => {
+  assert.equal(classToleranceMinutes(0), 0);
+  assert.equal(classToleranceMinutes(30), 30);
+  assert.equal(classToleranceMinutes(31), 15);
+  assert.equal(classToleranceMinutes(120), 15);
+  assert.equal(classToleranceMinutes(7.5), 15);
+  assert.equal(classToleranceMinutes(undefined), 15);
+});
+
+test("onTimeDeadlineMs: maks(jadwal, dibuka) + toleransi", () => {
+  const start = Date.parse("2026-11-25T10:00:00.000Z");
+  const session = (openedAt, toleranceMinutes = 15) => ({
+    startsAtMs: start,
+    startsAt: new Date(start).toISOString(),
+    openedAt,
+    toleranceMinutes,
+  });
+  // Proses bisnis §8: dibuka 09.50 -> batas 10.15; dibuka 10.11 -> batas 10.26.
+  assert.equal(
+    onTimeDeadlineMs(session("2026-11-25T09:50:00.000Z")),
+    Date.parse("2026-11-25T10:15:00.000Z"),
+  );
+  assert.equal(
+    onTimeDeadlineMs(session("2026-11-25T10:11:00.000Z")),
+    Date.parse("2026-11-25T10:26:00.000Z"),
+  );
+  assert.equal(
+    onTimeDeadlineMs(session(null, 20)),
+    Date.parse("2026-11-25T10:20:00.000Z"),
+  );
+  assert.equal(
+    onTimeDeadlineMs(session("2026-11-25T09:50:00.000Z", 90)),
+    Date.parse("2026-11-25T10:15:00.000Z"),
+  );
 });

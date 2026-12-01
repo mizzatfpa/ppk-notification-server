@@ -3,6 +3,7 @@ import {
   buildAslabRoster,
 } from "./aslabAnalyticsRules.js";
 import { paymentEvents } from "./pushEvents.js";
+import { onTimeDeadlineMs } from "./sessionActions.js";
 import {
   SESSION_ID_PATTERN,
   digest,
@@ -15,7 +16,6 @@ import {
   midtransSignature,
   sessionRoster,
   text,
-  toleranceForLab,
   validateQrCheckIn,
   values,
   verifyQrToken,
@@ -294,7 +294,6 @@ export function createBackendActions({
         labId,
         related.map((item) => item.data()),
       ),
-      toleranceMinutes: toleranceForLab(lab.data()),
       courseCode: text(group.get("courseCode")),
     };
   }
@@ -373,12 +372,7 @@ export function createBackendActions({
     const profile = profileSnap.data();
     const checkInMs = Date.now();
     const checkedInAt = new Date(checkInMs).toISOString();
-    const toleranceMinutes = toleranceForLab({
-      lateToleranceMinutes: session.toleranceMinutes,
-    });
-    const deadline =
-      (session.startsAtMs ?? Date.parse(session.startsAt)) +
-      toleranceMinutes * 60_000;
+    const deadline = onTimeDeadlineMs(session);
     const isLate = Number.isFinite(deadline) && checkInMs > deadline;
     const payload = {
       id: attendanceId,
