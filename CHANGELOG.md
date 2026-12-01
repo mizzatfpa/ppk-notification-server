@@ -4,6 +4,8 @@ Perubahan penting pada worker notifikasi dan aksi backend dicatat di sini. Entri
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-02
+
 - **Perbaikan TTL job push**: `expireAt` kini benar-benar 7 hari (sebelumnya ±2,8 jam karena konstanta `day` hanya 24 menit). Jendela pengecekan receipt tetap 24 menit agar receipt yang tidak pernah datang tidak di-retry berjam-jam.
 - **Optimasi read Firestore**: auto-close sesi memakai cache listener `sessions` sehingga timer tidak membaca Firestore saat listener siap; query `status == open` hanya menjadi cadangan saat startup atau setelah listener error. Timer antrean push memakai listener `push_delivery` (`dueAt >= 0`) dan hanya query bila ada job jatuh tempo. Listener notifikasi dipersempit ke sesi `scheduled`/`open`, izin `pending`, dan denda `unpaid`; keputusan izin dibaca dari perubahan `removed`. Listener `payment_transactions` dihapus karena notifikasi pembayaran dikirim langsung dari aksi server. Token push dan pemeriksaan kelayakan sesi/denda dibaca sekali per event atau per putaran antrean. Tidak ada aturan atau index baru yang perlu dideploy.
 - **Rekap presensi Aslab (#3)**: `POST /getAslabAttendanceAnalytics` dan `POST /getAslabAttendanceRoster` menyajikan ringkasan lintas mata kuliah untuk dashboard Aslab. Data `attendance` dibaca lewat Admin SDK karena aturan Firestore melarang Aslab membacanya langsung; peran `lab_assistant` dan cakupan `managedCourseIds` diverifikasi di server. Agregasi murni berada di `src/aslabAnalyticsRules.js`.
