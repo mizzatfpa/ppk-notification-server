@@ -9,7 +9,6 @@ import {
   fineCreatedEvents,
   inboxEntries,
   leaveEvents,
-  paymentEvents,
   pushMessage,
   sessionCreatedEvents,
   sessionEvents,
@@ -23,6 +22,7 @@ import {
 } from "./sessionActions.js";
 import { settleWrite } from "./writeSettlement.js";
 import { ActionError, createBackendActions } from "./backendActions.js";
+import { eligibilityKey, isNewDocument } from "./watchHelpers.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
 fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
@@ -81,13 +81,20 @@ const actions = createBackendActions({
   FieldValue,
   qrSecret: process.env.ATTENDANCE_QR_SECRET || "ppk-qr-local-secret",
   midtransKey: process.env.MIDTRANS_SERVER_KEY || "",
+  // payment_transactions hanya ditulis server ini, jadi notifikasinya dikirim
+  // langsung dari aksi pembayaran tanpa listener dan tanpa read tambahan.
+  notify: (event) =>
+    enqueue(event.eventId, event.eventTime, event.notices, event.source),
 });
 
 const jobs = db.collection("push_delivery");
 const tokenPattern = /^(Expo|Exponent)PushToken\[[A-Za-z0-9_-]+\]$/;
 const minute = 60_000;
-const day = 24 * minute;
+const day = 24 * 60 * minute;
 const sendWindow = 60 * minute;
+// Jendela receipt sengaja tetap 24 menit: setelah itu job diselesaikan sebagai
+// `unknown`, sehingga receipt yang tidak pernah datang tidak di-retry berjam-jam.
+const receiptWindow = 24 * minute;
 const queueInterval = Number(process.env.QUEUE_INTERVAL_MS || minute);
 const sessionCloseInterval = Number(
   process.env.SESSION_CLOSE_INTERVAL_MS || minute,
@@ -96,7 +103,6 @@ const previous = {
   sessions: new Map(),
   leave_requests: new Map(),
   fines: new Map(),
-  payment_transactions: new Map(),
 };
 const ready = Object.fromEntries(
   Object.keys(previous).map((name) => [name, false]),
@@ -125,6 +131,16 @@ function eventTimeOf(change) {
   return stampOf(change)?.toDate?.().toISOString() ?? new Date().toISOString();
 }
 
+async function emitNotices(name, result, change) {
+  if (!result?.notices.length) return;
+  await enqueue(
+    eventIdOf(name, change),
+    eventTimeOf(change),
+    result.notices,
+    result.source,
+  );
+}
+
 async function getTokens(uid) {
   const snap = await db
     .collection("users")
@@ -148,6 +164,9 @@ async function enqueue(eventId, eventTime, notices, source) {
   const inboxByKey = new Map(
     inbox.map((entry) => [entry.data.type + "/" + entry.uid, entry]),
   );
+  // Satu event bisa menghasilkan beberapa notice untuk uid yang sama; token
+  // dibaca sekali saja agar tidak menambah read Firestore per notice.
+  const tokensByUid = new Map();
   const writer = db.bulkWriter();
   const writes = [];
 
@@ -170,7 +189,11 @@ async function enqueue(eventId, eventTime, notices, source) {
       for (const { recipients, ...notice } of notices) {
         for (const uid of recipients) {
           const entry = inboxByKey.get(notice.type + "/" + uid);
-          const tokens = await getTokens(uid);
+          let tokens = tokensByUid.get(uid);
+          if (!tokens) {
+            tokens = await getTokens(uid);
+            tokensByUid.set(uid, tokens);
+          }
           for (const device of tokens) {
             const id = createHash("sha256")
               .update(JSON.stringify([eventId, notice.type, uid, device.id]))
@@ -222,29 +245,39 @@ async function callExpo(endpoint, body) {
   return endpoint === "send" ? data?.[0] : data?.[body.ids[0]];
 }
 
-async function stillEligible(job) {
+/**
+ * Satu antrean bisa berisi banyak job untuk sesi/denda yang sama (mis. satu
+ * sesi untuk seluruh peserta). `reads` menyimpan hasil baca per entitas dalam
+ * satu putaran, sehingga pemeriksaan kelayakan tidak menambah satu read per job.
+ */
+async function stillEligible(job, reads) {
+  const key = eligibilityKey(job);
+  if (!key) return true;
+  let pending = reads.get(key);
+  if (!pending) {
+    pending = db.doc(key).get();
+    reads.set(key, pending);
+  }
+  const snap = await pending;
   if (job.sessionId) {
-    const session = await db.collection("sessions").doc(job.sessionId).get();
-    const participants = session.get("participantIds");
+    const participants = snap.get("participantIds");
     return (
       Array.isArray(participants) &&
       participants.includes(job.uid) &&
-      (job.type !== "session_opened" || session.get("status") === "open")
+      (job.type !== "session_opened" || snap.get("status") === "open")
     );
   }
   if (job.leaveId) {
-    const leave = await db.collection("leave_requests").doc(job.leaveId).get();
     return (
-      leave.get("studentId") === job.uid &&
-      ["approved", "rejected"].includes(leave.get("status"))
+      snap.get("studentId") === job.uid &&
+      ["approved", "rejected"].includes(snap.get("status"))
     );
   }
   if (job.fineId) {
-    const fine = await db.collection("fines").doc(job.fineId).get();
-    if (!fine.exists || fine.get("studentId") !== job.uid) return false;
-    if (job.type === "fine_issued") return fine.get("status") === "unpaid";
-    if (job.type === "payment_success") return fine.get("status") === "paid";
-    if (job.type === "payment_failed") return fine.get("status") === "unpaid";
+    if (!snap.exists || snap.get("studentId") !== job.uid) return false;
+    if (job.type === "fine_issued") return snap.get("status") === "unpaid";
+    if (job.type === "payment_success") return snap.get("status") === "paid";
+    if (job.type === "payment_failed") return snap.get("status") === "unpaid";
   }
   return true;
 }
@@ -256,7 +289,7 @@ async function invalidateToken(ref, token) {
   });
 }
 
-async function deliver(ref) {
+async function deliver(ref, reads) {
   const job = await db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(ref);
     const data = snapshot.data();
@@ -298,7 +331,7 @@ async function deliver(ref) {
       return await finish("failed", code);
     }
 
-    if (Date.now() >= job.sendUntil || !(await stillEligible(job)))
+    if (Date.now() >= job.sendUntil || !(await stillEligible(job, reads)))
       return await finish("skipped");
     const token = (await tokenRef.get()).get("token");
     if (!tokenPattern.test(token)) return await finish("skipped");
@@ -310,7 +343,7 @@ async function deliver(ref) {
         ticketId: ticket.id,
         token,
         dueAt: Date.now() + 15 * minute,
-        receiptUntil: Date.now() + day,
+        receiptUntil: Date.now() + receiptWindow,
         attempts: 0,
       });
     }
@@ -369,9 +402,10 @@ async function processQueue({ force = false } = {}) {
       .orderBy("dueAt")
       .limit(100)
       .get();
+    const reads = new Map();
     for (let i = 0; i < due.size; i += 20) {
       await Promise.all(
-        due.docs.slice(i, i + 20).map((job) => deliver(job.ref)),
+        due.docs.slice(i, i + 20).map((job) => deliver(job.ref, reads)),
       );
     }
     lastQueueAt = new Date().toISOString();
@@ -632,8 +666,8 @@ async function findDueSessionIds() {
   if (ready.sessions && !watchFailed.sessions) {
     return dueSessionIds(previous.sessions, now);
   }
-  // Hanya sesi open: filter endsAt saja ikut membaca setiap sesi lampau
-  // (sudah closed) tiap menit, dan limit-nya membuat sesi baru tak tertutup.
+  // Hanya sesi open: filter endsAt saja juga membaca sesi lampau yang sudah
+  // closed. Tanpa limit agar sesi open terbaru tetap ikut ditutup.
   const snap = await db
     .collection("sessions")
     .where("status", "==", "open")
@@ -682,7 +716,10 @@ const handlers = {
     }),
   },
   leave_requests: {
-    modified: (before, after, id) => ({
+    // Listener hanya berisi status `pending`, sehingga keputusan muncul sebagai
+    // `removed` dengan data terbaru. `leaveEvents` tetap memerlukan before &
+    // after agar hanya transisi pending -> approved/rejected yang dikirim.
+    removed: (before, after, id) => ({
       notices: leaveEvents(before, after, id),
       source: after,
     }),
@@ -693,23 +730,24 @@ const handlers = {
       source: after,
     }),
   },
-  payment_transactions: {
-    modified: async (before, after) => {
-      const notices = paymentEvents(before, after);
-      if (!notices.length) return { notices, source: after };
-      let source = after;
-      if (after.fineId) {
-        const fine = await db.collection("fines").doc(after.fineId).get();
-        if (fine.exists) source = { ...fine.data(), ...after };
-      }
-      return { notices, source };
-    },
-  },
+};
+
+/**
+ * Query listener dibatasi agar initial snapshot tidak membaca seluruh riwayat.
+ * Keputusan izin dan pembayaran denda keluar dari query sebagai `removed`, jadi
+ * status terbaru masih tersedia di `change.doc.data()` tanpa read tambahan.
+ */
+const watchedQueries = {
+  sessions: () =>
+    db.collection("sessions").where("status", "in", ["scheduled", "open"]),
+  leave_requests: () =>
+    db.collection("leave_requests").where("status", "==", "pending"),
+  fines: () => db.collection("fines").where("status", "==", "unpaid"),
 };
 
 function watchCollection(name) {
   const map = previous[name];
-  return db.collection(name).onSnapshot(
+  return watchedQueries[name]().onSnapshot(
     async (snap) => {
       if (!ready[name]) {
         snap.docs.forEach((d) => map.set(d.id, d.data()));
@@ -723,32 +761,34 @@ function watchCollection(name) {
         const after = change.doc.data();
         if (change.type === "added") {
           map.set(id, after);
-          const result = handlers[name].added?.(after, id);
-          if (result?.notices.length)
-            await enqueue(
-              eventIdOf(name, change),
-              eventTimeOf(change),
-              result.notices,
-              result.source,
-            );
+          if (!isNewDocument(change)) continue;
+          await emitNotices(
+            name,
+            handlers[name].added?.(after, id),
+            change,
+          );
           continue;
         }
         if (change.type === "removed") {
+          const before = map.get(id);
           map.delete(id);
+          if (!before) continue;
+          await emitNotices(
+            name,
+            await handlers[name].removed?.(before, after ?? {}, id),
+            change,
+          );
           continue;
         }
         if (change.type === "modified") {
           const before = map.get(id);
           map.set(id, after);
           if (!before) continue;
-          const result = await handlers[name].modified?.(before, after, id);
-          if (result?.notices.length)
-            await enqueue(
-              eventIdOf(name, change),
-              eventTimeOf(change),
-              result.notices,
-              result.source,
-            );
+          await emitNotices(
+            name,
+            await handlers[name].modified?.(before, after, id),
+            change,
+          );
         }
       }
     },
