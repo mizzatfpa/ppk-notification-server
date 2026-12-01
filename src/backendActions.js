@@ -44,7 +44,7 @@ export class ActionError extends Error {
   }
 }
 
-function fail(code, message, reason) {
+export function fail(code, message, reason) {
   throw new ActionError(
     message,
     reason ?? code,

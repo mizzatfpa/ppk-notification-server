@@ -21,6 +21,7 @@ import {
 } from "./sessionActions.js";
 import { settleWrite } from "./writeSettlement.js";
 import { ActionError, createBackendActions } from "./backendActions.js";
+import { createScheduleActions } from "./scheduleActions.js";
 import { eligibilityKey, isNewDocument } from "./watchHelpers.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
@@ -74,7 +75,7 @@ const { FieldValue } = admin.firestore;
 if (!process.env.ATTENDANCE_QR_SECRET) {
   console.warn("ATTENDANCE_QR_SECRET belum disetel; memakai secret sementara.");
 }
-const actions = createBackendActions({
+const backendActions = createBackendActions({
   db,
   FieldValue,
   qrSecret: process.env.ATTENDANCE_QR_SECRET || "ppk-qr-local-secret",
@@ -84,6 +85,7 @@ const actions = createBackendActions({
   notify: (event) =>
     enqueue(event.eventId, event.eventTime, event.notices, event.source),
 });
+const actions = { ...backendActions, ...createScheduleActions({ db }) };
 
 const jobs = db.collection("push_delivery");
 const tokenPattern = /^(Expo|Exponent)PushToken\[[A-Za-z0-9_-]+\]$/;
@@ -471,6 +473,9 @@ async function verifyBearer(req) {
 }
 
 const ACTION_PATHS = {
+  "/createReplacementSession": "createReplacementSession",
+  "/createSchedulePattern": "createSchedulePattern",
+  "/rescheduleSession": "rescheduleSession",
   "/createFineCheckout": "createFineCheckout",
   "/deleteLabSafely": "deleteLabSafely",
   "/getAslabAttendanceAnalytics": "getAslabAttendanceAnalytics",
