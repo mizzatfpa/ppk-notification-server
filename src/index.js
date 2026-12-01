@@ -15,7 +15,6 @@ import {
   sessionEvents,
 } from "./pushEvents.js";
 import {
-  LATE_CHECK_IN_MS,
   closeExpiredSession,
   openSessionPatch,
   sessionRoster,
@@ -590,14 +589,18 @@ async function closeExpiredSessions() {
   if (sessionCloseRunning) return;
   sessionCloseRunning = true;
   try {
-    const threshold = new Date(Date.now() - LATE_CHECK_IN_MS).toISOString();
+    // Hanya sesi open: filter endsAt saja ikut membaca setiap sesi lampau
+    // (sudah closed) tiap menit, dan limit-nya membuat sesi baru tak tertutup.
     const snap = await db
       .collection("sessions")
-      .where("endsAt", "<=", threshold)
-      .limit(100)
+      .where("status", "==", "open")
       .get();
+    const now = Date.now();
+    const due = snap.docs.filter((doc) =>
+      closeExpiredSession(doc.data(), now),
+    );
     let closed = 0;
-    for (const doc of snap.docs) {
+    for (const doc of due) {
       const didClose = await db.runTransaction(async (transaction) => {
         const fresh = await transaction.get(doc.ref);
         const patch = closeExpiredSession(fresh.data(), Date.now());

@@ -77,6 +77,8 @@ test("closeExpiredSession menutup setelah 10 menit dari endsAt", () => {
     closedAt: "2026-11-29T10:10:00.000Z",
   });
   assert.equal(closeExpiredSession(scheduled, endsAtMs + LATE_CHECK_IN_MS), null);
+  const closed = { ...open, status: "closed" };
+  assert.equal(closeExpiredSession(closed, endsAtMs + LATE_CHECK_IN_MS), null);
 });
 
 test("sessionRoster dan toleranceForLab mengikuti data lab", () => {
