@@ -7,9 +7,13 @@ import util from "node:util";
 import admin from "firebase-admin";
 import {
   fineCreatedEvents,
+  fineWaivedEvents,
   inboxEntries,
   leaveEvents,
+  leaveSubmittedEvents,
   pushMessage,
+  scheduleChanged,
+  sessionCancelledEvents,
   sessionCreatedEvents,
   sessionEvents,
 } from "./pushEvents.js";
@@ -24,7 +28,11 @@ import { ActionError, createBackendActions } from "./backendActions.js";
 import { createScheduleActions } from "./scheduleActions.js";
 import { createAttendanceActions } from "./attendanceActions.js";
 import { fineAmountFrom } from "./attendanceRules.js";
-import { eligibilityKey, isNewDocument } from "./watchHelpers.js";
+import {
+  eligibilityKey,
+  isNewDocument,
+  stillEligibleFor,
+} from "./watchHelpers.js";
 
 const LOG_FILE = process.env.LOG_FILE || "./logs/server.log";
 fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
@@ -89,7 +97,12 @@ const backendActions = createBackendActions({
   notify: (event) =>
     enqueue(event.eventId, event.eventTime, event.notices, event.source),
 });
-const attendanceActions = createAttendanceActions({ db, fineAmount });
+const attendanceActions = createAttendanceActions({
+  db,
+  fineAmount,
+  notify: (event) =>
+    enqueue(event.eventId, event.eventTime, event.notices, event.source),
+});
 const actions = {
   ...backendActions,
   ...createScheduleActions({ db }),
@@ -268,27 +281,7 @@ async function stillEligible(job, reads) {
     reads.set(key, pending);
   }
   const snap = await pending;
-  if (job.sessionId) {
-    const participants = snap.get("participantIds");
-    return (
-      Array.isArray(participants) &&
-      participants.includes(job.uid) &&
-      (job.type !== "session_opened" || snap.get("status") === "open")
-    );
-  }
-  if (job.leaveId) {
-    return (
-      snap.get("studentId") === job.uid &&
-      ["approved", "rejected"].includes(snap.get("status"))
-    );
-  }
-  if (job.fineId) {
-    if (!snap.exists || snap.get("studentId") !== job.uid) return false;
-    if (job.type === "fine_issued") return snap.get("status") === "unpaid";
-    if (job.type === "payment_success") return snap.get("status") === "paid";
-    if (job.type === "payment_failed") return snap.get("status") === "unpaid";
-  }
-  return true;
+  return stillEligibleFor(job, snap.exists ? snap.data() : null);
 }
 
 async function invalidateToken(ref, token) {
@@ -707,25 +700,67 @@ async function closeExpiredSessions() {
   }
 }
 
+const ASLAB_CACHE_MS = 10 * minute;
+let aslabCache = { ids: [], at: 0 };
+
+/** UID Aslab untuk notifikasi jadwal; disimpan 10 menit agar hemat read. */
+async function aslabIds() {
+  if (Date.now() - aslabCache.at < ASLAB_CACHE_MS) return aslabCache.ids;
+  const snap = await db
+    .collection("users")
+    .where("role", "==", "lab_assistant")
+    .select()
+    .get();
+  aslabCache = { ids: snap.docs.map((d) => d.id), at: Date.now() };
+  return aslabCache.ids;
+}
+
+/** Event `removed` membawa versi lama; baca ulang dokumen untuk status terbaru. */
+async function freshDoc(collection, id) {
+  const snap = await db.collection(collection).doc(id).get();
+  return snap.exists ? snap.data() : null;
+}
+
 const handlers = {
   sessions: {
     added: (after, id) => ({
       notices: sessionCreatedEvents(after, id),
       source: after,
     }),
-    modified: (before, after, id) => ({
-      notices: sessionEvents(before, after, id),
+    modified: async (before, after, id) => ({
+      notices: sessionEvents(
+        before,
+        after,
+        id,
+        scheduleChanged(before, after) ? await aslabIds() : [],
+      ),
       source: after,
     }),
+    // Sesi keluar dari query saat ditutup, terlewat, atau dibatalkan.
+    removed: async (_before, _staleAfter, id) => {
+      const after = await freshDoc("sessions", id);
+      if (after?.status !== "cancelled") return null;
+      return {
+        notices: sessionCancelledEvents(after, id, await aslabIds()),
+        source: after,
+      };
+    },
   },
   leave_requests: {
+    added: async (after, id) => {
+      if (typeof after.sessionId !== "string" || !after.sessionId) return null;
+      const session = await freshDoc("sessions", after.sessionId);
+      return {
+        notices: leaveSubmittedEvents(after, id, session?.assistantIds),
+        source: { ...after, groupName: session?.groupName },
+      };
+    },
     // Listener hanya berisi status `pending`, sehingga keputusan muncul sebagai
     // `removed`. Event `removed` membawa versi lama dokumen (masih pending),
     // jadi status keputusan dibaca ulang: satu read per keputusan izin.
     removed: async (before, _staleAfter, id) => {
-      const snap = await db.collection("leave_requests").doc(id).get();
-      if (!snap.exists) return null;
-      const after = snap.data();
+      const after = await freshDoc("leave_requests", id);
+      if (!after) return null;
       return { notices: leaveEvents(before, after, id), source: after };
     },
   },
@@ -734,6 +769,12 @@ const handlers = {
       notices: fineCreatedEvents(after, id),
       source: after,
     }),
+    // Denda keluar dari query unpaid saat dibayar atau dibebaskan.
+    removed: async (before, _staleAfter, id) => {
+      const after = await freshDoc("fines", id);
+      if (!after) return null;
+      return { notices: fineWaivedEvents(before, after, id), source: after };
+    },
   },
 };
 
@@ -767,11 +808,7 @@ function watchCollection(name) {
         if (change.type === "added") {
           map.set(id, after);
           if (!isNewDocument(change)) continue;
-          await emitNotices(
-            name,
-            handlers[name].added?.(after, id),
-            change,
-          );
+          await emitNotices(name, handlers[name].added?.(after, id), change);
           continue;
         }
         if (change.type === "removed") {

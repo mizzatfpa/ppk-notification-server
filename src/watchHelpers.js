@@ -29,3 +29,45 @@ export function eligibilityKey(job) {
   if (job.fineId) return `fines/${job.fineId}`;
   return null;
 }
+
+const includes = (list, uid) => Array.isArray(list) && list.includes(uid);
+// Notifikasi jadwal juga dikirim ke Aslab, yang tidak tercantum di sesi.
+const ASLAB_SESSION_TYPES = new Set(["schedule_changed", "session_cancelled"]);
+const FINE_STATUS_BY_TYPE = {
+  fine_issued: "unpaid",
+  fine_waived: "waived",
+  payment_success: "paid",
+  payment_failed: "unpaid",
+};
+
+/**
+ * Push yang tertunda dikirim hanya bila dokumen sumbernya masih cocok dengan
+ * isi notifikasi. `data` null bila dokumen sudah dihapus.
+ */
+export function stillEligibleFor(job, data) {
+  if (job.sessionId) {
+    if (!data) return false;
+    if (job.type === "session_opened")
+      return data.status === "open" && includes(data.participantIds, job.uid);
+    if (job.type === "session_cancelled" && data.status !== "cancelled")
+      return false;
+    return (
+      includes(data.participantIds, job.uid) ||
+      ASLAB_SESSION_TYPES.has(job.type)
+    );
+  }
+  if (job.leaveId) {
+    if (!data) return false;
+    if (job.type === "leave_submitted") return data.status === "pending";
+    return (
+      data.studentId === job.uid &&
+      ["approved", "rejected"].includes(data.status)
+    );
+  }
+  if (job.fineId) {
+    if (!data || data.studentId !== job.uid) return false;
+    const status = FINE_STATUS_BY_TYPE[job.type];
+    return !status || data.status === status;
+  }
+  return true;
+}

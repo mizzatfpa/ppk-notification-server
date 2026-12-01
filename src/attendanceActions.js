@@ -11,6 +11,7 @@ import {
   reasonOf,
 } from "./attendanceRules.js";
 import { commitAttendance } from "./attendanceWrites.js";
+import { manualEvents } from "./pushEvents.js";
 
 const text = (value) => (typeof value === "string" ? value.trim() : "");
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -24,7 +25,8 @@ function idOf(value, label) {
 
 function requireReason(value) {
   const reason = reasonOf(value);
-  if (!reason) fail("invalid-argument", "Alasan wajib diisi (maks. 300 karakter).");
+  if (!reason)
+    fail("invalid-argument", "Alasan wajib diisi (maks. 300 karakter).");
   return reason;
 }
 
@@ -32,7 +34,12 @@ function requireReason(value) {
  * Aksi presensi oleh Asprak: absen manual, batal/koreksi absen, dan izin
  * manual (asumsi 29–30, 38), plus penanda izin kedaluwarsa (asumsi 37).
  */
-export function createAttendanceActions({ db, fineAmount, now = () => Date.now() }) {
+export function createAttendanceActions({
+  db,
+  fineAmount,
+  notify = async () => {},
+  now = () => Date.now(),
+}) {
   const users = db.collection("users");
   const sessions = db.collection("sessions");
   const attendance = db.collection("attendance");
@@ -50,7 +57,8 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
   /** Baca sesi di transaction dan pastikan aktor Asprak sesi itu. */
   async function sessionFor(tx, uid, sessionId) {
     const snap = await tx.get(sessions.doc(sessionId));
-    if (!snap.exists) fail("not-found", "Sesi tidak ditemukan.", "session_not_found");
+    if (!snap.exists)
+      fail("not-found", "Sesi tidak ditemukan.", "session_not_found");
     const session = snap.data();
     if (!(session.assistantIds ?? []).includes(uid)) {
       fail("permission-denied", "Kamu bukan Asprak sesi ini.");
@@ -61,6 +69,23 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
   function requireOpen(session) {
     const error = openSessionError(session, now());
     if (error) fail("failed-precondition", error, "invalid_status");
+  }
+
+  /** Kabari Praktikan setelah transaction berhasil; gagal kirim tidak membatalkan aksi. */
+  async function tellStudent(type, studentId, ids, session, nowIso) {
+    try {
+      await notify({
+        eventId: `${type}:${Object.values(ids).join(":")}:${nowIso}`,
+        eventTime: nowIso,
+        notices: manualEvents(type, studentId, ids),
+        source: {
+          courseName: session.courseName,
+          groupName: session.groupName,
+        },
+      });
+    } catch (err) {
+      console.error(`[notify] ${type} gagal`, err);
+    }
   }
 
   function input(body) {
@@ -81,7 +106,7 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
     }
     const student = studentSnap.data();
 
-    return db.runTransaction(async (tx) => {
+    const result = await db.runTransaction(async (tx) => {
       const session = await sessionFor(tx, uid, sessionId);
       requireOpen(session);
       if (!(session.participantIds ?? []).includes(studentId)) {
@@ -112,9 +137,25 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
       if (failure === "already_checked_in") {
         fail("already-exists", "Praktikan sudah absen di sesi ini.", failure);
       }
-      if (failure) fail("failed-precondition", "Izin Praktikan sudah disetujui.", failure);
-      return { attendanceId: payload.id, punctuality: payload.punctuality };
+      if (failure)
+        fail("failed-precondition", "Izin Praktikan sudah disetujui.", failure);
+      return {
+        response: {
+          attendanceId: payload.id,
+          punctuality: payload.punctuality,
+        },
+        session,
+        nowIso,
+      };
     });
+    await tellStudent(
+      "attendance_manual",
+      studentId,
+      { sessionId },
+      result.session,
+      result.nowIso,
+    );
+    return result.response;
   }
 
   async function readRecord(tx, sessionId, studentId) {
@@ -122,7 +163,12 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
     const fineRef = fines.doc(fineIdOf(sessionId, studentId));
     const [snap, fineSnap] = await Promise.all([tx.get(ref), tx.get(fineRef)]);
     if (!snap.exists) fail("not-found", "Praktikan belum absen di sesi ini.");
-    return { ref, record: snap.data(), fineRef, fine: fineSnap.exists ? fineSnap.data() : null };
+    return {
+      ref,
+      record: snap.data(),
+      fineRef,
+      fine: fineSnap.exists ? fineSnap.data() : null,
+    };
   }
 
   function waiveIfUnpaid(tx, fineRef, fine, reason, uid, nowIso) {
@@ -140,7 +186,14 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
       const { ref, fineRef, fine } = await readRecord(tx, sessionId, studentId);
       const nowIso = new Date(now()).toISOString();
       tx.delete(ref);
-      waiveIfUnpaid(tx, fineRef, fine, WAIVE_REASONS.attendanceCancelled, uid, nowIso);
+      waiveIfUnpaid(
+        tx,
+        fineRef,
+        fine,
+        WAIVE_REASONS.attendanceCancelled,
+        uid,
+        nowIso,
+      );
       tx.set(db.collection("attendance_corrections").doc(), {
         sessionId,
         studentId,
@@ -164,7 +217,11 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
     return db.runTransaction(async (tx) => {
       const session = await sessionFor(tx, uid, sessionId);
       requireOpen(session);
-      const { ref, record, fineRef, fine } = await readRecord(tx, sessionId, studentId);
+      const { ref, record, fineRef, fine } = await readRecord(
+        tx,
+        sessionId,
+        studentId,
+      );
       if (record.punctuality === punctuality) {
         fail("failed-precondition", "Status absen sudah sesuai.");
       }
@@ -179,7 +236,14 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
         correctedAt: nowIso,
       });
       if (punctuality === "ontime") {
-        waiveIfUnpaid(tx, fineRef, fine, WAIVE_REASONS.attendanceCorrected, uid, nowIso);
+        waiveIfUnpaid(
+          tx,
+          fineRef,
+          fine,
+          WAIVE_REASONS.attendanceCorrected,
+          uid,
+          nowIso,
+        );
       } else if (!fine || fine.status === "waived") {
         tx.set(
           fineRef,
@@ -215,7 +279,7 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
       fail("not-found", "Praktikan tidak ditemukan.");
     }
     const student = studentSnap.data();
-    return db.runTransaction(async (tx) => {
+    const result = await db.runTransaction(async (tx) => {
       const session = await sessionFor(tx, uid, sessionId);
       const id = `${sessionId}_${studentId}`;
       const [leaveSnap, attendanceSnap] = await Promise.all([
@@ -245,18 +309,30 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
         reviewedBy: uid,
         reviewedAt: nowIso,
       });
-      return { leaveId: id };
+      return { response: { leaveId: id }, session, nowIso };
     });
+    await tellStudent(
+      "leave_manual",
+      studentId,
+      { leaveId: result.response.leaveId },
+      result.session,
+      result.nowIso,
+    );
+    return result.response;
   }
 
   /** Tandai izin menunggu yang melewati 1×24 jam setelah sesi sebagai kedaluwarsa. */
   async function expireLeaves() {
     const pending = await leaves.where("status", "==", "pending").get();
     if (pending.empty) return 0;
-    const sessionIds = [...new Set(pending.docs.map((d) => text(d.get("sessionId"))))].filter(Boolean);
+    const sessionIds = [
+      ...new Set(pending.docs.map((d) => text(d.get("sessionId")))),
+    ].filter(Boolean);
     const sessionById = new Map();
     for (let i = 0; i < sessionIds.length; i += MAX_IN) {
-      const refs = sessionIds.slice(i, i + MAX_IN).map((id) => sessions.doc(id));
+      const refs = sessionIds
+        .slice(i, i + MAX_IN)
+        .map((id) => sessions.doc(id));
       for (const snap of await db.getAll(...refs)) {
         if (snap.exists) sessionById.set(snap.id, snap.data());
       }
@@ -279,7 +355,12 @@ export function createAttendanceActions({ db, fineAmount, now = () => Date.now()
   }
 
   return {
-    actions: { cancelAttendance, correctAttendance, createManualLeave, manualCheckIn },
+    actions: {
+      cancelAttendance,
+      correctAttendance,
+      createManualLeave,
+      manualCheckIn,
+    },
     expireLeaves,
   };
 }

@@ -5,6 +5,11 @@ const titles = {
   session_opened: "Sesi praktikum dibuka",
   session_scheduled: "Jadwal praktikum baru",
   schedule_changed: "Jadwal praktikum berubah",
+  session_cancelled: "Sesi praktikum dibatalkan",
+  leave_submitted: "Pengajuan izin baru",
+  leave_manual: "Izin dicatat Asprak",
+  attendance_manual: "Kamu diabsenkan Asprak",
+  fine_waived: "Denda dibebaskan",
   leave_decided: "Keputusan izin tersedia",
   fine_issued: "Tagihan denda baru",
   payment_success: "Pembayaran denda berhasil",
@@ -31,18 +36,16 @@ function when(iso) {
   return Number.isNaN(date.getTime()) ? "" : timeFormat.format(date) + " WIB";
 }
 
-function participantsOf(session) {
+const validUid = (uid) =>
+  typeof uid === "string" && uid.length > 0 && !uid.includes("/");
+
+function uidsOf(...lists) {
   return [
-    ...new Set(
-      (Array.isArray(session.participantIds)
-        ? session.participantIds
-        : []
-      ).filter(
-        (uid) => typeof uid === "string" && uid.length && !uid.includes("/"),
-      ),
-    ),
-  ];
+    ...new Set(lists.flatMap((list) => (Array.isArray(list) ? list : []))),
+  ].filter(validUid);
 }
+
+const participantsOf = (session) => uidsOf(session.participantIds);
 
 export function sessionCreatedEvents(created, sessionId) {
   const recipients = participantsOf(created);
@@ -50,22 +53,63 @@ export function sessionCreatedEvents(created, sessionId) {
   return [{ type: "session_scheduled", sessionId, recipients }];
 }
 
-export function sessionEvents(before, after, sessionId) {
-  const recipients = participantsOf(after);
-  if (!recipients.length) return [];
+export function scheduleChanged(before, after) {
+  return scheduleFields.some(
+    (field) => (before[field] ?? null) !== (after[field] ?? null),
+  );
+}
 
+/** Sesi dibuka ke Praktikan; jadwal digeser ke Praktikan dan Aslab. */
+export function sessionEvents(before, after, sessionId, aslabIds = []) {
+  const recipients = participantsOf(after);
   const events = [];
-  if (before.status === "scheduled" && after.status === "open") {
+  if (
+    recipients.length &&
+    before.status === "scheduled" &&
+    after.status === "open"
+  ) {
     events.push({ type: "session_opened", sessionId, recipients });
   }
-  if (
-    scheduleFields.some(
-      (field) => (before[field] ?? null) !== (after[field] ?? null),
-    )
-  ) {
-    events.push({ type: "schedule_changed", sessionId, recipients });
+  const changedFor = uidsOf(recipients, aslabIds);
+  if (changedFor.length && scheduleChanged(before, after)) {
+    events.push({
+      type: "schedule_changed",
+      sessionId,
+      recipients: changedFor,
+    });
   }
   return events;
+}
+
+/** Sesi yang keluar dari query karena dibatalkan: Praktikan kelas dan Aslab. */
+export function sessionCancelledEvents(after, sessionId, aslabIds = []) {
+  if (after?.status !== "cancelled") return [];
+  const recipients = uidsOf(after.participantIds, aslabIds);
+  return recipients.length
+    ? [{ type: "session_cancelled", sessionId, recipients }]
+    : [];
+}
+
+/** Pengajuan izin baru ke Asprak sesi. */
+export function leaveSubmittedEvents(leave, leaveId, assistantIds) {
+  if (leave?.status !== "pending" || leave.manual) return [];
+  const recipients = uidsOf(assistantIds);
+  return recipients.length
+    ? [{ type: "leave_submitted", leaveId, recipients }]
+    : [];
+}
+
+/** Izin manual atau absen manual oleh Asprak, ke Praktikan yang bersangkutan. */
+export function manualEvents(type, studentId, ids) {
+  return validUid(studentId) ? [{ type, ...ids, recipients: [studentId] }] : [];
+}
+
+/** Denda yang keluar dari query unpaid karena dibebaskan. */
+export function fineWaivedEvents(before, after, fineId) {
+  if (before?.status !== "unpaid" || after?.status !== "waived") return [];
+  if (!validUid(after.studentId) || after.studentId !== before.studentId)
+    return [];
+  return [{ type: "fine_waived", fineId, recipients: [after.studentId] }];
 }
 
 export function leaveEvents(before, after, leaveId) {
@@ -134,6 +178,22 @@ export function noticeContent(type, source = {}) {
     body = name + " sudah dibuka. Silakan presensi dari area lab.";
   } else if (type === "schedule_changed" && name) {
     body = name + " kini " + (schedule || "berubah") + atLab + ".";
+  } else if (type === "session_cancelled" && name) {
+    body = name + (schedule ? " " + schedule : "") + " dibatalkan.";
+  } else if (type === "leave_submitted") {
+    const who = text(source.studentName);
+    body =
+      (who || "Praktikan") +
+      " mengajukan izin" +
+      (name ? " untuk " + name : "") +
+      ".";
+  } else if (type === "leave_manual") {
+    body = "Asprak mencatat izinmu" + (name ? " untuk " + name : "") + ".";
+  } else if (type === "attendance_manual") {
+    body = "Asprak mencatat kehadiranmu" + (name ? " di " + name : "") + ".";
+  } else if (type === "fine_waived") {
+    body =
+      "Denda" + (name ? " " + name : "") + " dibebaskan. Tidak perlu dibayar.";
   } else if (type === "leave_decided") {
     const decision =
       source.status === "approved"
