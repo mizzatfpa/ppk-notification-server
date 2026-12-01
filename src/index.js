@@ -28,6 +28,7 @@ import { ActionError, createBackendActions } from "./backendActions.js";
 import { createScheduleActions } from "./scheduleActions.js";
 import { createAttendanceActions } from "./attendanceActions.js";
 import { fineAmountFrom } from "./attendanceRules.js";
+import { createEnrollmentActions } from "./enrollmentActions.js";
 import {
   eligibilityKey,
   isNewDocument,
@@ -107,6 +108,7 @@ const actions = {
   ...backendActions,
   ...createScheduleActions({ db }),
   ...attendanceActions.actions,
+  ...createEnrollmentActions({ db, FieldValue }),
 };
 
 const jobs = db.collection("push_delivery");
@@ -476,6 +478,9 @@ async function verifyBearer(req) {
 
 const ACTION_PATHS = {
   "/cancelAttendance": "cancelAttendance",
+  "/claimPlacements": "claimPlacements",
+  "/inviteAssistants": "inviteAssistants",
+  "/placeStudents": "placeStudents",
   "/correctAttendance": "correctAttendance",
   "/createManualLeave": "createManualLeave",
   "/manualCheckIn": "manualCheckIn",
