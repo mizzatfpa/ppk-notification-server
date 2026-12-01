@@ -76,26 +76,6 @@ export function dueSessionIds(entries, nowMs = Date.now()) {
   return ids;
 }
 
-export function sessionRoster(session, labId, assignments) {
-  const participantIds = new Set(values(session.participantIds));
-  const assistantIds = new Set(values(session.assistantIds));
-  for (const assignment of assignments) {
-    if (assignment.assignmentType === "participant") {
-      if (assignment.labId === labId) participantIds.add(assignment.userId);
-      else participantIds.delete(assignment.userId);
-    } else if (
-      assignment.assignmentType === "assistant" &&
-      assignment.labId === labId
-    ) {
-      assistantIds.add(assignment.userId);
-    }
-  }
-  return {
-    participantIds: [...participantIds],
-    assistantIds: [...assistantIds],
-  };
-}
-
 export const DEFAULT_TOLERANCE_MINUTES = 15;
 export const MAX_TOLERANCE_MINUTES = 30;
 
@@ -118,4 +98,23 @@ export function onTimeDeadlineMs(session) {
   const opened = session.openedAt ? Date.parse(session.openedAt) : Number.NaN;
   const base = Number.isFinite(opened) ? Math.max(starts, opened) : starts;
   return base + classToleranceMinutes(session.toleranceMinutes) * 60_000;
+}
+
+const ids = (value) => [
+  ...new Set(values(value).filter((id) => typeof id === "string" && id)),
+];
+
+/**
+ * Data kelas yang disalin ke sesi saat dibuka. Roster dan toleransi milik
+ * kelas, jadi perubahan Aslab berlaku untuk sesi yang belum dibuka (proses
+ * bisnis asumsi 25). Tanpa dokumen kelas, roster sesi dibiarkan.
+ */
+export function classSessionPatch(classData) {
+  const toleranceMinutes = classToleranceMinutes(classData?.toleranceMinutes);
+  if (!classData) return { toleranceMinutes };
+  return {
+    participantIds: ids(classData.participantIds),
+    assistantIds: ids(classData.assistantIds),
+    toleranceMinutes,
+  };
 }

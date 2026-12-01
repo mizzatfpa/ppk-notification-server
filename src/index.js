@@ -16,9 +16,8 @@ import {
 import {
   closeExpiredSession,
   dueSessionIds,
-  classToleranceMinutes,
+  classSessionPatch,
   openSessionPatch,
-  sessionRoster,
 } from "./sessionActions.js";
 import { settleWrite } from "./writeSettlement.js";
 import { ActionError, createBackendActions } from "./backendActions.js";
@@ -603,32 +602,11 @@ async function handleOpenSession(req, res) {
       return { error: "forbidden" };
     }
 
-    const labSnap = session.labId
-      ? await transaction.get(db.collection("labs").doc(session.labId))
-      : null;
-    const lab = labSnap?.exists ? labSnap.data() : undefined;
-    const courseId =
-      typeof lab?.courseId === "string" ? lab.courseId.trim() : "";
-    let roster = {};
-    if (session.status === "scheduled" && courseId) {
-      const assignments = await transaction.get(
-        db.collection("labAssignments").where("courseId", "==", courseId),
-      );
-      roster = sessionRoster(
-        session,
-        session.labId,
-        assignments.docs.map((doc) => doc.data()),
-      );
-    }
-    Object.assign(session, roster);
-
-    // Toleransi kelas disalin saat sesi dibuka: perubahan Aslab berlaku untuk
-    // sesi yang belum dibuka (proses bisnis asumsi 25).
     const classSnap = session.classId
       ? await transaction.get(db.collection("classes").doc(session.classId))
       : null;
-    const toleranceMinutes = classToleranceMinutes(
-      classSnap?.exists ? classSnap.get("toleranceMinutes") : undefined,
+    const classPatch = classSessionPatch(
+      classSnap?.exists ? classSnap.data() : null,
     );
 
     const openSnap = await transaction.get(
@@ -641,11 +619,7 @@ async function handleOpenSession(req, res) {
     const outcome = openSessionPatch(session, Date.now(), openSessions, uid);
     if (outcome.error) return outcome;
 
-    transaction.update(sessionRef, {
-      ...outcome.patch,
-      ...roster,
-      toleranceMinutes,
-    });
+    transaction.update(sessionRef, { ...outcome.patch, ...classPatch });
     return outcome;
   });
 

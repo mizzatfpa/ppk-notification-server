@@ -6,7 +6,7 @@ import {
   closeExpiredSession,
   dueSessionIds,
   openSessionPatch,
-  sessionRoster,
+  classSessionPatch,
   classToleranceMinutes,
   onTimeDeadlineMs,
 } from "../src/sessionActions.js";
@@ -98,19 +98,26 @@ test("dueSessionIds hanya memilih sesi open yang lewat batas tutup", () => {
   assert.deepEqual(dueSessionIds([], endsAtMs + LATE_CHECK_IN_MS), []);
 });
 
-test("sessionRoster mengikuti penempatan lab", () => {
+test("classSessionPatch menyalin roster dan toleransi dari kelas", () => {
   assert.deepEqual(
-    sessionRoster(
-      { participantIds: ["a"], assistantIds: ["x"] },
-      "lab-a",
-      [
-        { assignmentType: "participant", labId: "lab-a", userId: "b" },
-        { assignmentType: "participant", labId: "lab-b", userId: "a" },
-        { assignmentType: "assistant", labId: "lab-a", userId: "y" },
-      ],
-    ),
-    { participantIds: ["b"], assistantIds: ["x", "y"] },
+    classSessionPatch({
+      participantIds: ["b", "a", "b", 7, ""],
+      assistantIds: ["aslab", "asprak-1"],
+      toleranceMinutes: 20,
+    }),
+    {
+      participantIds: ["b", "a"],
+      assistantIds: ["aslab", "asprak-1"],
+      toleranceMinutes: 20,
+    },
   );
+  assert.deepEqual(classSessionPatch({ toleranceMinutes: 90 }), {
+    participantIds: [],
+    assistantIds: [],
+    toleranceMinutes: 15,
+  });
+  // Tanpa dokumen kelas, roster sesi tidak ditimpa.
+  assert.deepEqual(classSessionPatch(null), { toleranceMinutes: 15 });
 });
 
 test("classToleranceMinutes: bilangan bulat 0-30, selain itu 15", () => {
