@@ -4,6 +4,7 @@ import {
   LATE_CHECK_IN_MS,
   OPEN_EARLY_MS,
   closeExpiredSession,
+  dueSessionIds,
   openSessionPatch,
   sessionRoster,
   toleranceForLab,
@@ -79,6 +80,21 @@ test("closeExpiredSession menutup setelah 10 menit dari endsAt", () => {
   assert.equal(closeExpiredSession(scheduled, endsAtMs + LATE_CHECK_IN_MS), null);
   const closed = { ...open, status: "closed" };
   assert.equal(closeExpiredSession(closed, endsAtMs + LATE_CHECK_IN_MS), null);
+});
+
+test("dueSessionIds hanya memilih sesi open yang lewat batas tutup", () => {
+  const open = { ...scheduled, status: "open" };
+  const later = { ...open, endsAtMs: endsAtMs + 60 * 60_000 };
+  const sessions = new Map([
+    ["due", open],
+    ["closed", { ...open, status: "closed" }],
+    ["scheduled", scheduled],
+    ["later", later],
+  ]);
+  assert.deepEqual(dueSessionIds(sessions, endsAtMs + LATE_CHECK_IN_MS), [
+    "due",
+  ]);
+  assert.deepEqual(dueSessionIds([], endsAtMs + LATE_CHECK_IN_MS), []);
 });
 
 test("sessionRoster dan toleranceForLab mengikuti data lab", () => {
