@@ -67,6 +67,15 @@ export function closeExpiredSession(session, nowMs = Date.now()) {
   return { status: "closed", closedAt: new Date(nowMs).toISOString() };
 }
 
+/** ID sesi yang sudah waktunya ditutup otomatis dari pasangan [id, data]. */
+export function dueSessionIds(entries, nowMs = Date.now()) {
+  const ids = [];
+  for (const [id, session] of entries) {
+    if (closeExpiredSession(session, nowMs)) ids.push(id);
+  }
+  return ids;
+}
+
 export function sessionRoster(session, labId, assignments) {
   const participantIds = new Set(values(session.participantIds));
   const assistantIds = new Set(values(session.assistantIds));
