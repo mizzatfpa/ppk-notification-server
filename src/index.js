@@ -90,8 +90,11 @@ const actions = createBackendActions({
 const jobs = db.collection("push_delivery");
 const tokenPattern = /^(Expo|Exponent)PushToken\[[A-Za-z0-9_-]+\]$/;
 const minute = 60_000;
-const day = 24 * minute;
+const day = 24 * 60 * minute;
 const sendWindow = 60 * minute;
+// Jendela receipt sengaja tetap 24 menit: setelah itu job diselesaikan sebagai
+// `unknown`, sehingga receipt yang tidak pernah datang tidak di-retry berjam-jam.
+const receiptWindow = 24 * minute;
 const queueInterval = Number(process.env.QUEUE_INTERVAL_MS || minute);
 const sessionCloseInterval = Number(
   process.env.SESSION_CLOSE_INTERVAL_MS || minute,
@@ -340,7 +343,7 @@ async function deliver(ref, reads) {
         ticketId: ticket.id,
         token,
         dueAt: Date.now() + 15 * minute,
-        receiptUntil: Date.now() + day,
+        receiptUntil: Date.now() + receiptWindow,
         attempts: 0,
       });
     }
