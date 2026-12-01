@@ -201,7 +201,7 @@ async function enqueue(eventId, eventTime, notices, source) {
   }
   const failure = (await Promise.all(writes)).find(Boolean);
   if (failure) throw failure;
-  void processQueue();
+  void processQueue({ force: true });
 }
 
 async function callExpo(endpoint, body) {
@@ -327,8 +327,41 @@ async function deliver(ref) {
   }
 }
 
-async function processQueue() {
+// dueAt setiap job yang belum selesai (`finish` menghapus field-nya). Dijaga
+// listener agar timer per menit tidak membayar query kosong saat antrean sepi.
+const pendingDueAt = new Map();
+let pendingWatch = "loading"; // "loading" | "ready" | "failed"
+
+function watchPendingJobs() {
+  return jobs.where("dueAt", ">=", 0).onSnapshot(
+    (snap) => {
+      for (const change of snap.docChanges()) {
+        if (change.type === "removed") pendingDueAt.delete(change.doc.id);
+        else pendingDueAt.set(change.doc.id, change.doc.get("dueAt"));
+      }
+      pendingWatch = "ready";
+    },
+    (err) => {
+      pendingWatch = "failed";
+      console.error("[watch] push_delivery error", err);
+    },
+  );
+}
+
+function hasDueJob(nowMs) {
+  for (const dueAt of pendingDueAt.values()) {
+    if (dueAt <= nowMs) return true;
+  }
+  return false;
+}
+
+/** `force` dipakai `enqueue`: job baru mungkin belum sampai ke listener. */
+async function processQueue({ force = false } = {}) {
   if (queueRunning) return;
+  if (!force && pendingWatch === "ready" && !hasDueJob(Date.now())) {
+    lastQueueAt = new Date().toISOString();
+    return;
+  }
   queueRunning = true;
   try {
     const due = await jobs
@@ -727,6 +760,7 @@ function watchCollection(name) {
 }
 
 const unsubs = Object.keys(handlers).map(watchCollection);
+unsubs.push(watchPendingJobs());
 const queueTimer = setInterval(() => void processQueue(), queueInterval);
 queueTimer.unref();
 const sessionCloseTimer = setInterval(
