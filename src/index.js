@@ -813,7 +813,12 @@ function watchCollection(name) {
         if (change.type === "added") {
           map.set(id, after);
           if (!isNewDocument(change)) continue;
-          await emitNotices(name, handlers[name].added?.(after, id), change);
+          // Handler `added` izin async (membaca sesi), jadi hasilnya ditunggu.
+          await emitNotices(
+            name,
+            await handlers[name].added?.(after, id),
+            change,
+          );
           continue;
         }
         if (change.type === "removed") {
