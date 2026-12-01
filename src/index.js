@@ -717,12 +717,14 @@ const handlers = {
   },
   leave_requests: {
     // Listener hanya berisi status `pending`, sehingga keputusan muncul sebagai
-    // `removed` dengan data terbaru. `leaveEvents` tetap memerlukan before &
-    // after agar hanya transisi pending -> approved/rejected yang dikirim.
-    removed: (before, after, id) => ({
-      notices: leaveEvents(before, after, id),
-      source: after,
-    }),
+    // `removed`. Event `removed` membawa versi lama dokumen (masih pending),
+    // jadi status keputusan dibaca ulang: satu read per keputusan izin.
+    removed: async (before, _staleAfter, id) => {
+      const snap = await db.collection("leave_requests").doc(id).get();
+      if (!snap.exists) return null;
+      const after = snap.data();
+      return { notices: leaveEvents(before, after, id), source: after };
+    },
   },
   fines: {
     added: (after, id) => ({
@@ -734,8 +736,8 @@ const handlers = {
 
 /**
  * Query listener dibatasi agar initial snapshot tidak membaca seluruh riwayat.
- * Keputusan izin dan pembayaran denda keluar dari query sebagai `removed`, jadi
- * status terbaru masih tersedia di `change.doc.data()` tanpa read tambahan.
+ * Dokumen yang keluar dari query muncul sebagai `removed` dengan data versi
+ * lama; handler yang butuh status terbaru harus membacanya ulang.
  */
 const watchedQueries = {
   sessions: () =>

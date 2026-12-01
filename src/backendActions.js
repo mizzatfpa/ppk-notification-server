@@ -820,6 +820,11 @@ export function createBackendActions({
         return null;
       }
 
+      // Transaksi Firestore menolak read setelah write: baca denda dulu.
+      const fineRef = fines.doc(current.fineId);
+      const fineSnap = await tx.get(fineRef);
+      const fine = fineSnap.exists ? fineSnap.data() : null;
+
       const now = new Date().toISOString();
       const update = {
         status,
@@ -833,10 +838,6 @@ export function createBackendActions({
         update.failureReason = String(official.transaction_status || "failed");
       }
       tx.update(txRef, update);
-
-      const fineRef = fines.doc(current.fineId);
-      const fineSnap = await tx.get(fineRef);
-      const fine = fineSnap.exists ? fineSnap.data() : null;
       if (fine && fine.studentId === current.studentId) {
         if (
           status === "success" &&
