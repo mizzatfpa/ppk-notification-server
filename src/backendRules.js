@@ -17,13 +17,6 @@ const values = (value) => (Array.isArray(value) ? value : []);
 const digest = (...parts) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
-function toleranceForLab(lab) {
-  const minutes = lab?.lateToleranceMinutes;
-  return Number.isInteger(minutes) && minutes >= 0 && minutes <= 120
-    ? minutes
-    : 15;
-}
-
 function sessionRoster(group, labId, assignments) {
   const participantIds = new Set(values(group.participantIds));
   const assistantIds = new Set(values(group.assistantIds));
@@ -224,7 +217,6 @@ export {
   qrSlot,
   sessionRoster,
   text,
-  toleranceForLab,
   validateQrCheckIn,
   values,
   verifyQrToken,

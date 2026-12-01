@@ -16,9 +16,9 @@ import {
 import {
   closeExpiredSession,
   dueSessionIds,
+  classToleranceMinutes,
   openSessionPatch,
   sessionRoster,
-  toleranceForLab,
 } from "./sessionActions.js";
 import { settleWrite } from "./writeSettlement.js";
 import { ActionError, createBackendActions } from "./backendActions.js";
@@ -622,6 +622,15 @@ async function handleOpenSession(req, res) {
     }
     Object.assign(session, roster);
 
+    // Toleransi kelas disalin saat sesi dibuka: perubahan Aslab berlaku untuk
+    // sesi yang belum dibuka (proses bisnis asumsi 25).
+    const classSnap = session.classId
+      ? await transaction.get(db.collection("classes").doc(session.classId))
+      : null;
+    const toleranceMinutes = classToleranceMinutes(
+      classSnap?.exists ? classSnap.get("toleranceMinutes") : undefined,
+    );
+
     const openSnap = await transaction.get(
       db.collection("sessions").where("status", "==", "open"),
     );
@@ -632,15 +641,11 @@ async function handleOpenSession(req, res) {
     const outcome = openSessionPatch(session, Date.now(), openSessions, uid);
     if (outcome.error) return outcome;
 
-    const patch = { ...outcome.patch, ...roster };
-    if (
-      !Number.isInteger(session.toleranceMinutes) ||
-      session.toleranceMinutes < 0 ||
-      session.toleranceMinutes > 120
-    ) {
-      patch.toleranceMinutes = toleranceForLab(lab);
-    }
-    transaction.update(sessionRef, patch);
+    transaction.update(sessionRef, {
+      ...outcome.patch,
+      ...roster,
+      toleranceMinutes,
+    });
     return outcome;
   });
 
