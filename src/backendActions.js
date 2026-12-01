@@ -3,7 +3,8 @@ import {
   buildAslabRoster,
 } from "./aslabAnalyticsRules.js";
 import { paymentEvents } from "./pushEvents.js";
-import { onTimeDeadlineMs } from "./sessionActions.js";
+import { punctualityAt } from "./attendanceRules.js";
+import { commitAttendance } from "./attendanceWrites.js";
 import {
   SESSION_ID_PATTERN,
   digest,
@@ -122,6 +123,7 @@ export function createBackendActions({
   FieldValue,
   qrSecret,
   midtransKey,
+  fineAmount,
   notify = async () => {},
 }) {
   const users = db.collection("users");
@@ -244,8 +246,6 @@ export function createBackendActions({
     const profile = profileSnap.data();
     const checkInMs = Date.now();
     const checkedInAt = new Date(checkInMs).toISOString();
-    const deadline = onTimeDeadlineMs(session);
-    const isLate = Number.isFinite(deadline) && checkInMs > deadline;
     const payload = {
       id: attendanceId,
       sessionId: signedSessionId,
@@ -254,8 +254,7 @@ export function createBackendActions({
       studentName: profile.displayName || "",
       ...(profile.nim ? { studentNim: profile.nim } : {}),
       checkedInAt,
-      punctuality: isLate ? "late" : "ontime",
-      minutesLate: isLate ? Math.ceil((checkInMs - deadline) / 60_000) : 0,
+      ...punctualityAt(session, checkInMs),
       deviceLocation: {
         latitude: location.latitude,
         longitude: location.longitude,
@@ -264,18 +263,19 @@ export function createBackendActions({
       distanceMeters: validation.distanceMeters,
     };
 
-    try {
-      await attendance.doc(attendanceId).create(payload);
-    } catch (error) {
-      if (error?.code === 6) {
-        fail(
-          "already-exists",
-          "Kamu sudah presensi di sesi ini.",
-          "already_checked_in",
-        );
-      }
-      throw error;
+    const failure = await db.runTransaction((tx) =>
+      commitAttendance(tx, db, {
+        sessionId: signedSessionId,
+        session,
+        payload,
+        fineAmount,
+        nowIso: checkedInAt,
+      }),
+    );
+    if (failure === "already_checked_in") {
+      fail("already-exists", "Kamu sudah presensi di sesi ini.", failure);
     }
+    if (failure) qrFailure(failure);
     return {
       attendanceId,
       checkedInAt,
