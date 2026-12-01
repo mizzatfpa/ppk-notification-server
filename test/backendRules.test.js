@@ -7,7 +7,6 @@ import {
   issueQrToken,
   mapMidtransStatus,
   midtransSignature,
-  sessionRoster,
   validateQrCheckIn,
   verifyQrToken,
 } from "../src/backendRules.js";
@@ -77,20 +76,6 @@ test("validasi presensi memakai radius lab dan akurasi dari server", () => {
     }).reason,
     "lab_inactive",
   );
-});
-
-test("roster sesi mengikuti penempatan lab", () => {
-  const roster = sessionRoster(
-    { participantIds: ["a", "b"], assistantIds: ["as1"] },
-    "lab-1",
-    [
-      { assignmentType: "participant", labId: "lab-1", userId: "c" },
-      { assignmentType: "participant", labId: "lab-2", userId: "a" },
-      { assignmentType: "assistant", labId: "lab-1", userId: "as2" },
-    ],
-  );
-  assert.deepEqual(roster.participantIds.sort(), ["b", "c"]);
-  assert.deepEqual(roster.assistantIds.sort(), ["as1", "as2"]);
 });
 
 test("status Midtrans dipetakan monotonic", () => {

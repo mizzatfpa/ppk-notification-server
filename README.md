@@ -61,22 +61,20 @@ Aktifkan Firestore TTL pada field `expireAt` koleksi `push_delivery` agar riwaya
 
 ## Endpoint HTTP
 
-Semua endpoint aksi memakai `POST` dengan header `Authorization: Bearer <Firebase ID token>` dan body JSON. Respons sukses `{ "ok": true, "data": ... }`; kegagalan `{ "ok": false, "reason": "...", "message": "..." }`. Worker memverifikasi token, peran, dan cakupan data (mis. `managedCourseIds` untuk Aslab) sebelum menulis.
+Semua endpoint aksi memakai `POST` dengan header `Authorization: Bearer <Firebase ID token>` dan body JSON. Respons sukses `{ "ok": true, "data": ... }`; kegagalan `{ "ok": false, "reason": "...", "message": "..." }`. Worker memverifikasi token dan peran (Aslab mengelola seluruh kelas dan lab) sebelum menulis.
 
 | Endpoint                            | Kegunaan                                                            |
 | ----------------------------------- | ------------------------------------------------------------------- |
 | `GET /health`                       | Status listener, antrean, dan auto-close sesi                       |
-| `POST /openSession`                 | Membuka sesi; jendela `startsAt - 15 menit` sampai `endsAt`         |
+| `POST /openSession`                 | Membuka sesi dan menyalin roster serta toleransi dari kelas         |
 | `POST /issueAttendanceQr`           | Membuat QR presensi HMAC dengan slot 30 detik                       |
 | `POST /submitQrCheckIn`             | Memverifikasi QR, jendela sesi, izin, dan geofence                  |
-| `POST /getLabSessionRoster`         | Rekap presensi per sesi                                             |
-| `POST /resolveStudentByEmail`       | Mencari praktikan untuk penempatan lab                              |
-| `POST /importLab`                   | Mengimpor laboratorium beserta penempatan peserta                   |
-| `POST /changeLabAssignment`         | Menambah atau memindahkan penempatan lab                            |
+| `POST /resolveStudentByEmail`       | Mencari praktikan berdasarkan email                                 |
+| `POST /importLab`                   | Membuat atau memperbarui lab (nama, gedung, koordinat, radius)      |
 | `POST /deleteLabSafely`             | Menghapus lab yang belum dipakai                                    |
 | `POST /createFineCheckout`          | Membuat transaksi denda Midtrans                                    |
 | `POST /webhooks/midtrans`           | Menerima notifikasi pembayaran (dipanggil Midtrans, bukan aplikasi) |
-| `POST /getAslabAttendanceAnalytics` | Rekap presensi lintas mata kuliah yang dikelola Aslab               |
+| `POST /getAslabAttendanceAnalytics` | Rekap presensi seluruh sesi dalam `fromIso`..`toIso` (maks. 40 hari) |
 | `POST /getAslabAttendanceRoster`    | Daftar presensi per sesi untuk Aslab                                |
 
 Aplikasi memanggil endpoint di atas lewat `callServerAction` dengan base URL `EXPO_PUBLIC_NOTIFICATION_SERVER_URL`. Endpoint baru hanya aktif setelah worker di-deploy/di-restart; `404` berarti worker lama masih berjalan. Set `ATTENDANCE_QR_SECRET` dan `MIDTRANS_SERVER_KEY` di environment worker sebelum produksi.

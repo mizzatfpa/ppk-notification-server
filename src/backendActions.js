@@ -11,10 +11,8 @@ import {
   isLeaveBlockingCheckIn,
   issueQrToken,
   mapMidtransStatus,
-  matchingCourse,
   midtransAuth,
   midtransSignature,
-  sessionRoster,
   text,
   validateQrCheckIn,
   values,
@@ -82,8 +80,14 @@ async function readByField(ref, field, ids) {
   return snapshots.flatMap((snap) => snap.docs.map(withId));
 }
 
-function uniqueById(items) {
-  return [...new Map(items.map((item) => [item.id, item])).values()];
+/** Dokumen yang masih ada dari daftar ID; satu panggilan getAll. */
+async function readByIds(db, ref, ids) {
+  const unique = [...new Set(ids)].filter(
+    (id) => typeof id === "string" && id && !id.includes("/"),
+  );
+  if (!unique.length) return [];
+  const snaps = await db.getAll(...unique.map((id) => ref.doc(id)));
+  return snaps.filter((snap) => snap.exists).map(withId);
 }
 
 const qrFailureMessages = {
@@ -115,7 +119,6 @@ function qrFailure(reason) {
  */
 export function createBackendActions({
   db,
-  auth,
   FieldValue,
   qrSecret,
   midtransKey,
@@ -125,7 +128,6 @@ export function createBackendActions({
   const labs = db.collection("labs");
   const classes = db.collection("classes");
   const sessions = db.collection("sessions");
-  const assignments = db.collection("labAssignments");
   const attendance = db.collection("attendance");
   const leaveRequests = db.collection("leave_requests");
   const fines = db.collection("fines");
@@ -138,105 +140,12 @@ export function createBackendActions({
     return role;
   }
 
-  async function requireAslab(uid) {
-    const snap = await users.doc(uid).get();
-    const actor = snap.exists ? { uid, ...snap.data() } : null;
-    if (actor?.role !== "lab_assistant") {
-      fail("permission-denied", "Hanya Aslab yang dapat melihat rekap ini.");
-    }
-    return actor;
-  }
-
-  function requireCourse(actor, courseId) {
-    if (
-      actor?.role !== "lab_assistant" ||
-      !text(courseId) ||
-      !values(actor.managedCourseIds).includes(courseId)
-    ) {
-      fail(
-        "permission-denied",
-        "Anda tidak ditugaskan pada mata kuliah ini.",
-      );
-    }
-  }
-
-  async function readLab(tx, actor, labId, active = true) {
-    const ref = labs.doc(labId);
-    const snap = await tx.get(ref);
-    if (!snap.exists) fail("not-found", "Laboratorium tidak ditemukan.");
-    const lab = snap.data();
-    requireCourse(actor, lab.courseId);
-    if (active && lab.isActive !== true) {
-      fail("failed-precondition", "Laboratorium tujuan tidak aktif.");
-    }
-    return { ref, lab };
-  }
-
-  async function resolveUser(tx, identifier, role) {
-    const value = text(identifier);
-    if (!value || value.length > 254) {
-      fail("invalid-argument", "Masukkan email atau NIM yang valid.");
-    }
-    if (value.includes("@")) {
-      let account;
-      try {
-        account = await auth.getUserByEmail(value.toLowerCase());
-      } catch (error) {
-        if (
-          error?.code === "auth/user-not-found" ||
-          error?.code === "auth/invalid-email"
-        ) {
-          fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-        }
-        throw error;
-      }
-      const profile = await tx.get(users.doc(account.uid));
-      if (account.disabled || profile.get("role") !== role) {
-        fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-      }
-      return profile;
-    }
-    const snap = await tx.get(
-      users
-        .where("nim", "==", value.toUpperCase())
-        .where("role", "==", role)
-        .limit(2),
-    );
-    if (snap.empty) {
-      fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-    }
-    if (snap.size !== 1) {
-      fail(
-        "failed-precondition",
-        "Identitas belum unik. Gunakan email akun.",
-      );
-    }
-    return snap.docs[0];
-  }
-
-  async function labRosterDocs(tx, labId, lab, field, userId, remove) {
-    const [scheduled, groups] = await Promise.all([
-      tx.get(
-        sessions
-          .where("labId", "==", labId)
-          .where("status", "==", "scheduled")
-          .limit(451),
-      ),
-      tx.get(classes.where("labId", "==", labId).limit(451)),
-    ]);
-    const related = [...scheduled.docs, ...groups.docs].filter((item) => {
-      const data = item.data();
-      const correctCourse =
-        !text(data.courseCode) || matchingCourse(lab, data);
-      return correctCourse && (!remove || values(data[field]).includes(userId));
-    });
-    if (scheduled.size > 450 || groups.size > 450) {
-      fail(
-        "resource-exhausted",
-        "Terlalu banyak sesi atau kelas untuk satu perubahan.",
-      );
-    }
-    return related;
+  /** Satu Aslab mengelola seluruh kelas dan lab, tanpa cakupan mata kuliah. */
+  async function requireAslab(
+    uid,
+    message = "Hanya Aslab yang dapat melihat rekap ini.",
+  ) {
+    await requireRole(uid, ["lab_assistant"], message);
   }
 
   async function resolveStudentByEmail(uid, data) {
@@ -259,43 +168,6 @@ export function createBackendActions({
       };
     }
     fail("not-found", "Praktikan dengan email itu tidak ditemukan.");
-  }
-
-  async function getLabSessionRoster(uid, data) {
-    const labId = docId(data?.labId);
-    const classId = docId(data?.classId);
-    const [actor, group, lab] = await db.getAll(
-      users.doc(uid),
-      classes.doc(classId),
-      labs.doc(labId),
-    );
-    if (
-      !["assistant", "lab_assistant"].includes(actor.get("role")) ||
-      !values(group.get("assistantIds")).includes(uid)
-    ) {
-      fail("permission-denied", "Anda tidak ditugaskan pada kelas ini.");
-    }
-    if (!lab.exists || lab.get("isActive") !== true) {
-      fail("failed-precondition", "Pilih laboratorium yang aktif.");
-    }
-    if (!matchingCourse(lab.data(), group.data())) {
-      fail(
-        "failed-precondition",
-        "Laboratorium berasal dari mata kuliah lain.",
-      );
-    }
-    const courseId = text(lab.get("courseId"));
-    const related = courseId
-      ? (await assignments.where("courseId", "==", courseId).get()).docs
-      : [];
-    return {
-      ...sessionRoster(
-        group.data(),
-        labId,
-        related.map((item) => item.data()),
-      ),
-      courseCode: text(group.get("courseCode")),
-    };
   }
 
   async function issueAttendanceQr(uid, data) {
@@ -412,7 +284,6 @@ export function createBackendActions({
   }
 
   async function importLab(uid, data) {
-    const courseId = text(data?.courseId);
     const input = data?.input ?? {};
     const name = text(input.name);
     const building = text(input.building);
@@ -439,11 +310,9 @@ export function createBackendActions({
       );
     }
 
+    await requireAslab(uid, "Hanya Aslab yang dapat mengimpor lab.");
     return db.runTransaction(async (tx) => {
-      requireCourse((await tx.get(users.doc(uid))).data(), courseId);
-      const known = await tx.get(
-        labs.where("courseId", "==", courseId).where("name", "==", name),
-      );
+      const known = await tx.get(labs.where("name", "==", name));
       const sameBuilding = known.docs.filter(
         (item) =>
           text(item.get("building")).toLowerCase() === building.toLowerCase(),
@@ -457,19 +326,11 @@ export function createBackendActions({
       const ref =
         sameBuilding[0]?.ref ??
         labs.doc(
-          "import_" +
-            digest(courseId, name.toLowerCase(), building.toLowerCase()),
+          "import_" + digest(name.toLowerCase(), building.toLowerCase()),
         );
-      const existing = (await tx.get(ref)).data();
-      if (existing && existing.courseId !== courseId) {
-        fail(
-          "permission-denied",
-          "Lab berada di luar mata kuliah yang ditugaskan.",
-        );
-      }
+      const existing = (await tx.get(ref)).exists;
       const now = new Date().toISOString();
       const payload = {
-        courseId,
         name,
         building,
         description: description || null,
@@ -478,107 +339,43 @@ export function createBackendActions({
         isActive,
         updatedAt: now,
       };
-      if (existing) tx.update(ref, payload);
-      else
-        tx.create(ref, {
+      // Lab hanya data tempat: field mata kuliah dan toleransi lama dibuang.
+      if (existing) {
+        tx.update(ref, {
           ...payload,
-          courseCode: courseId,
-          createdBy: uid,
-          createdAt: now,
+          courseId: FieldValue.delete(),
+          courseCode: FieldValue.delete(),
+          lateToleranceMinutes: FieldValue.delete(),
         });
+      } else {
+        tx.create(ref, { ...payload, createdBy: uid, createdAt: now });
+      }
       return { labId: ref.id };
-    });
-  }
-
-  async function changeLabAssignment(uid, data) {
-    const { action, identifier } = data ?? {};
-    if (!["participant", "assistant", "move"].includes(action)) {
-      fail("invalid-argument", "Jenis penempatan tidak valid.");
-    }
-    const labId = docId(data?.labId);
-    const sourceId = action === "move" ? docId(data?.fromLabId) : null;
-    if (sourceId === labId) {
-      fail("invalid-argument", "Pilih lab tujuan yang berbeda.");
-    }
-    const kind = action === "assistant" ? "assistant" : "participant";
-    const role = kind === "assistant" ? "assistant" : "student";
-
-    return db.runTransaction(async (tx) => {
-      const actor = (await tx.get(users.doc(uid))).data();
-      const { lab } = await readLab(tx, actor, labId);
-      const source = sourceId ? await readLab(tx, actor, sourceId, false) : null;
-      if (source && source.lab.courseId !== lab.courseId) {
-        fail(
-          "failed-precondition",
-          "Pemindahan hanya berlaku dalam mata kuliah yang sama.",
-        );
-      }
-      const user = await resolveUser(tx, identifier, role);
-      const ref = assignments.doc(
-        digest(kind, kind === "assistant" ? labId : lab.courseId, user.id),
-      );
-      const previous = (await tx.get(ref)).data();
-      const field = kind === "assistant" ? "assistantIds" : "participantIds";
-      if (source && previous?.labId !== sourceId) {
-        fail("failed-precondition", "Praktikan tidak terdaftar pada lab asal.");
-      }
-      if (!source && previous && previous.labId !== labId) {
-        fail(
-          "failed-precondition",
-          "Praktikan sudah ditempatkan. Gunakan fitur pemindahan lab.",
-        );
-      }
-      const [targetDocs, sourceDocs] = await Promise.all([
-        labRosterDocs(tx, labId, lab, field, user.id, false),
-        source
-          ? labRosterDocs(tx, sourceId, source.lab, field, user.id, true)
-          : [],
-      ]);
-      if (targetDocs.length + sourceDocs.length > 450) {
-        fail(
-          "resource-exhausted",
-          "Terlalu banyak roster untuk satu perubahan.",
-        );
-      }
-
-      tx.set(ref, {
-        courseId: lab.courseId,
-        labId,
-        userId: user.id,
-        assignmentType: kind,
-        updatedBy: uid,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      for (const item of targetDocs) {
-        tx.update(item.ref, { [field]: FieldValue.arrayUnion(user.id) });
-      }
-      for (const item of sourceDocs) {
-        tx.update(item.ref, { [field]: FieldValue.arrayRemove(user.id) });
-      }
-      return { uid: user.id, labId };
     });
   }
 
   async function deleteLabSafely(uid, data) {
     const labId = docId(data?.labId);
+    await requireAslab(uid, "Hanya Aslab yang dapat menghapus lab.");
     return db.runTransaction(async (tx) => {
-      const actor = (await tx.get(users.doc(uid))).data();
-      const { ref, lab } = await readLab(tx, actor, labId, false);
+      const ref = labs.doc(labId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) fail("not-found", "Laboratorium tidak ditemukan.");
+      const lab = snap.data();
       const checks = [
         sessions.where("labId", "==", labId).limit(1),
         classes.where("labId", "==", labId).limit(1),
-        assignments.where("labId", "==", labId).limit(1),
       ];
       if (text(lab.name)) checks.push(sessions.where("lab", "==", lab.name));
       const results = await Promise.all(checks.map((query) => tx.get(query)));
-      const exactReference = results.slice(0, 3).some((item) => !item.empty);
-      const legacyReference = results[3]?.docs.some(
+      const exactReference = results.slice(0, 2).some((item) => !item.empty);
+      const legacyReference = results[2]?.docs.some(
         (item) => !text(item.get("labId")),
       );
       if (exactReference || legacyReference) {
         fail(
           "failed-precondition",
-          "Lab masih tercatat pada sesi, kelas, atau penempatan. Nonaktifkan untuk menjaga riwayat.",
+          "Lab masih tercatat pada sesi atau kelas. Nonaktifkan untuk menjaga riwayat.",
           "lab_in_use",
         );
       }
@@ -869,20 +666,12 @@ export function createBackendActions({
   }
 
   /**
-   * Rekap presensi untuk seluruh mata kuliah yang dikelola Aslab. Dokumen
-   * attendance tidak bisa dibaca klien karena aturan Firestore membatasi
-   * aksesnya ke asprak penanggung jawab sesi (#85).
+   * Rekap presensi seluruh sesi dalam periode. Dokumen attendance tidak bisa
+   * dibaca klien karena aturan Firestore membatasi aksesnya ke asprak
+   * penanggung jawab sesi (#85).
    */
   async function getAslabAttendanceAnalytics(uid, body) {
-    const actor = await requireAslab(uid);
-    const courseIds = [...new Set(values(body?.courseIds).map(text))].filter(
-      Boolean,
-    );
-    const managed = values(actor.managedCourseIds);
-    if (!courseIds.length || courseIds.some((id) => !managed.includes(id))) {
-      fail("permission-denied", "Mata kuliah di luar cakupan Aslab.");
-    }
-
+    await requireAslab(uid);
     const fromIso = text(body?.fromIso);
     const toIso = text(body?.toIso);
     const from = Date.parse(fromIso);
@@ -897,24 +686,17 @@ export function createBackendActions({
       fail("invalid-argument", "Rentang periode tidak valid.");
     }
 
-    const sessionSnapshots = await Promise.all(
-      chunk(courseIds).map((valuesChunk) =>
-        sessions
-          .where("courseCode", "in", valuesChunk)
-          .where("startsAt", ">=", fromIso)
-          .where("startsAt", "<", toIso)
-          .get(),
-      ),
-    );
-    const sessionList = uniqueById(
-      sessionSnapshots.flatMap((snap) => snap.docs.map(withId)),
-    );
+    const sessionSnap = await sessions
+      .where("startsAt", ">=", fromIso)
+      .where("startsAt", "<", toIso)
+      .get();
+    const sessionList = sessionSnap.docs.map(withId);
     const sessionIds = sessionList.map((item) => item.id);
     const [attendanceList, leaveList, labList, classList] = await Promise.all([
       readByField(attendance, "sessionId", sessionIds),
       readByField(leaveRequests, "sessionId", sessionIds),
-      readByField(labs, "courseId", courseIds),
-      readByField(classes, "courseCode", courseIds),
+      readByIds(db, labs, sessionList.map((item) => item.labId)),
+      readByIds(db, classes, sessionList.map((item) => item.classId)),
     ]);
 
     return buildAslabAnalytics({
@@ -928,22 +710,11 @@ export function createBackendActions({
   }
 
   async function getAslabAttendanceRoster(uid, body) {
-    const actor = await requireAslab(uid);
+    await requireAslab(uid);
     const sessionId = docId(body?.sessionId);
     const snap = await sessions.doc(sessionId).get();
     if (!snap.exists) fail("not-found", "Sesi tidak ditemukan.");
     const sessionData = withId(snap);
-
-    let courseCode = text(sessionData.courseCode);
-    if (!courseCode && sessionData.classId) {
-      const classSnap = await classes.doc(docId(sessionData.classId)).get();
-      if (classSnap.exists) courseCode = text(classSnap.get("courseCode"));
-    }
-    if (!courseCode && sessionData.labId) {
-      const labSnap = await labs.doc(docId(sessionData.labId)).get();
-      if (labSnap.exists) courseCode = text(labSnap.get("courseId"));
-    }
-    requireCourse(actor, courseCode);
 
     const [attendanceSnap, leaveSnap] = await Promise.all([
       attendance.where("sessionId", "==", sessionId).get(),
@@ -969,12 +740,10 @@ export function createBackendActions({
   }
 
   return {
-    changeLabAssignment,
     createFineCheckout,
     deleteLabSafely,
     getAslabAttendanceAnalytics,
     getAslabAttendanceRoster,
-    getLabSessionRoster,
     importLab,
     issueAttendanceQr,
     midtransWebhook,

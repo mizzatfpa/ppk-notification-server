@@ -17,32 +17,6 @@ const values = (value) => (Array.isArray(value) ? value : []);
 const digest = (...parts) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
-function sessionRoster(group, labId, assignments) {
-  const participantIds = new Set(values(group.participantIds));
-  const assistantIds = new Set(values(group.assistantIds));
-  for (const assignment of assignments) {
-    if (assignment.assignmentType === "participant") {
-      if (assignment.labId === labId) participantIds.add(assignment.userId);
-      else participantIds.delete(assignment.userId);
-    } else if (
-      assignment.labId === labId &&
-      assignment.assignmentType === "assistant"
-    ) {
-      assistantIds.add(assignment.userId);
-    }
-  }
-  return {
-    participantIds: [...participantIds],
-    assistantIds: [...assistantIds],
-  };
-}
-
-function matchingCourse(lab, group) {
-  if (!lab.courseId) return true;
-  const code = text(group.courseCode);
-  return code === lab.courseId || (code && code === text(lab.courseCode));
-}
-
 function signatureFor(sessionId, slot, secret) {
   return createHmac("sha256", secret)
     .update(`${sessionId}.${slot}`)
@@ -211,11 +185,9 @@ export {
   isLeaveBlockingCheckIn,
   issueQrToken,
   mapMidtransStatus,
-  matchingCourse,
   midtransAuth,
   midtransSignature,
   qrSlot,
-  sessionRoster,
   text,
   validateQrCheckIn,
   values,
