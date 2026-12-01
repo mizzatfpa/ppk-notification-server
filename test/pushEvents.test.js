@@ -95,6 +95,10 @@ test("paymentEvents hanya untuk perubahan status success/failed", () => {
       recipients: ["student1"],
     },
   ]);
+  assert.deepEqual(
+    paymentEvents({ ...after, status: "pending" }, { ...after, status: "failed" }),
+    [{ type: "payment_failed", fineId: "f1", recipients: ["student1"] }],
+  );
   assert.deepEqual(paymentEvents(after, { ...after, status: "failed" }), [
     { type: "payment_failed", fineId: "f1", recipients: ["student1"] },
   ]);

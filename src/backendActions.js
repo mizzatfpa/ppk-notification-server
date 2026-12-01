@@ -2,6 +2,7 @@ import {
   buildAslabAnalytics,
   buildAslabRoster,
 } from "./aslabAnalyticsRules.js";
+import { paymentEvents } from "./pushEvents.js";
 import {
   SESSION_ID_PATTERN,
   digest,
@@ -112,7 +113,14 @@ function qrFailure(reason) {
  * Endpoint yang sebelumnya menjadi Cloud Functions. Semua pemeriksaan hak
  * akses diulang di sini karena Admin SDK melewati firestore.rules.
  */
-export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransKey }) {
+export function createBackendActions({
+  db,
+  auth,
+  FieldValue,
+  qrSecret,
+  midtransKey,
+  notify = async () => {},
+}) {
   const users = db.collection("users");
   const labs = db.collection("labs");
   const classes = db.collection("classes");
@@ -647,6 +655,27 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
     return data;
   }
 
+  /**
+   * Notifikasi pembayaran dikirim dari aksi server, bukan listener, karena
+   * `payment_transactions` hanya ditulis worker ini. ID event deterministik
+   * menjaga webhook yang diulang tidak membuat notifikasi ganda.
+   */
+  async function notifyPaymentChange(event) {
+    if (!event) return;
+    const notices = paymentEvents(event.before, event.after);
+    if (!notices.length) return;
+    try {
+      await notify({
+        eventId: `payment_transactions:${event.orderId}:${event.after.status}`,
+        eventTime: event.eventTime,
+        notices,
+        source: event.source,
+      });
+    } catch (error) {
+      console.error("[push] payment notification error", error);
+    }
+  }
+
   async function createFineCheckout(uid, data) {
     requireMidtransKey();
     const fineId = text(data?.fineId);
@@ -722,14 +751,30 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
       return { ok: true, orderId: result.orderId, redirectUrl };
     } catch (error) {
       console.error("[midtrans] snap error", error.message);
+      const failedAt = new Date().toISOString();
+      const failureReason = String(error.message || "snap_error").slice(0, 200);
       await transactions.doc(result.orderId).update({
         status: "failed",
-        failureReason: String(error.message || "snap_error").slice(0, 200),
-        updatedAt: new Date().toISOString(),
+        failureReason,
+        updatedAt: failedAt,
       });
       await fines.doc(fineId).update({
         pendingOrderId: FieldValue.delete(),
-        updatedAt: new Date().toISOString(),
+        updatedAt: failedAt,
+      });
+      await notifyPaymentChange({
+        orderId: result.orderId,
+        before: { status: "pending" },
+        after: {
+          ...result.fine,
+          fineId,
+          studentId: uid,
+          status: "failed",
+          failureReason,
+          updatedAt: failedAt,
+        },
+        source: { ...result.fine, fineId, studentId: uid, status: "failed" },
+        eventTime: failedAt,
       });
       fail("internal", "Gagal membuat transaksi pembayaran.", "payment_failed");
     }
@@ -762,17 +807,17 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
       official.transaction_time ||
       new Date().toISOString();
     const txRef = transactions.doc(orderId);
-    await db.runTransaction(async (tx) => {
+    const notification = await db.runTransaction(async (tx) => {
       const txSnap = await tx.get(txRef);
-      if (!txSnap.exists) return;
+      if (!txSnap.exists) return null;
       const current = txSnap.data();
-      if (current.status === "success") return;
-      if (current.status === "failed" && status === "pending") return;
+      if (current.status === "success") return null;
+      if (current.status === "failed" && status === "pending") return null;
 
       const amount = Math.round(Number(official.gross_amount || current.amount));
       if (amount !== Math.round(Number(current.amount))) {
         console.warn("[midtrans] jumlah tidak cocok", orderId);
-        return;
+        return null;
       }
 
       const now = new Date().toISOString();
@@ -791,32 +836,40 @@ export function createBackendActions({ db, auth, FieldValue, qrSecret, midtransK
 
       const fineRef = fines.doc(current.fineId);
       const fineSnap = await tx.get(fineRef);
-      if (!fineSnap.exists) return;
-      const fine = fineSnap.data();
-      if (fine.studentId !== current.studentId) return;
-
-      if (
-        status === "success" &&
-        fine.status !== "paid" &&
-        fine.status !== "waived"
-      ) {
-        tx.update(fineRef, {
-          status: "paid",
-          paidAt,
-          pendingOrderId: FieldValue.delete(),
-          updatedAt: now,
-        });
-      } else if (
-        status === "failed" &&
-        fine.pendingOrderId === orderId &&
-        fine.status === "unpaid"
-      ) {
-        tx.update(fineRef, {
-          pendingOrderId: FieldValue.delete(),
-          updatedAt: now,
-        });
+      const fine = fineSnap.exists ? fineSnap.data() : null;
+      if (fine && fine.studentId === current.studentId) {
+        if (
+          status === "success" &&
+          fine.status !== "paid" &&
+          fine.status !== "waived"
+        ) {
+          tx.update(fineRef, {
+            status: "paid",
+            paidAt,
+            pendingOrderId: FieldValue.delete(),
+            updatedAt: now,
+          });
+        } else if (
+          status === "failed" &&
+          fine.pendingOrderId === orderId &&
+          fine.status === "unpaid"
+        ) {
+          tx.update(fineRef, {
+            pendingOrderId: FieldValue.delete(),
+            updatedAt: now,
+          });
+        }
       }
+
+      return {
+        orderId,
+        before: current,
+        after: { ...current, ...update },
+        source: { ...(fine ?? {}), ...current, ...update },
+        eventTime: now,
+      };
     });
+    await notifyPaymentChange(notification);
     return { status: 200, body: { ok: true } };
   }
 

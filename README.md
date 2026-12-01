@@ -18,6 +18,17 @@ Server ini juga melayani seluruh aksi aplikasi yang sebelumnya memakai Cloud Fun
 
 Inbox selalu ditulis untuk semua kejadian di atas, walau push sudah lewat jendela 60 menit atau perangkat tidak punya token. ID dokumen inbox dan antrean deterministik, jadi pemicu yang diulang tidak membuat notifikasi ganda.
 
+Listener sengaja dibatasi agar initial snapshot tidak membaca seluruh riwayat:
+
+| Collection            | Query listener                     | Alasan                                              |
+| --------------------- | ---------------------------------- | --------------------------------------------------- |
+| `sessions`            | `status in [scheduled, open]`      | Sesi closed/cancelled tidak pernah memicu notifikasi |
+| `fines`               | `status == unpaid`                 | Hanya denda baru `unpaid` yang memicu notifikasi     |
+| `leave_requests`      | `status == pending`                | Keputusan keluar dari query sebagai `removed` dengan data terbaru |
+| `payment_transactions`| tidak dipantau                     | Hanya ditulis worker ini; notifikasi dikirim langsung dari aksi pembayaran |
+
+Dokumen yang masuk ke query karena statusnya berubah (misalnya pengajuan izin ditolak lalu diajukan ulang) tidak memicu notifikasi "baru": `createTime` dan `updateTime`-nya berbeda. Query auto-close sesi hanya membaca maksimal 100 sesi `status == open` (index otomatis Firestore), lalu menyaring `endsAt` di memori. Dengan begitu sesi historis yang sudah `closed` tidak ikut dibaca setiap menit dan tidak ada index komposit baru yang perlu dideploy.
+
 ## Penyiapan (WSL/Linux)
 
 ```bash
