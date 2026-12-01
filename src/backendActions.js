@@ -80,8 +80,14 @@ async function readByField(ref, field, ids) {
   return snapshots.flatMap((snap) => snap.docs.map(withId));
 }
 
-function uniqueById(items) {
-  return [...new Map(items.map((item) => [item.id, item])).values()];
+/** Dokumen yang masih ada dari daftar ID; satu panggilan getAll. */
+async function readByIds(db, ref, ids) {
+  const unique = [...new Set(ids)].filter(
+    (id) => typeof id === "string" && id && !id.includes("/"),
+  );
+  if (!unique.length) return [];
+  const snaps = await db.getAll(...unique.map((id) => ref.doc(id)));
+  return snaps.filter((snap) => snap.exists).map(withId);
 }
 
 const qrFailureMessages = {
@@ -134,38 +140,12 @@ export function createBackendActions({
     return role;
   }
 
-  async function requireAslab(uid) {
-    const snap = await users.doc(uid).get();
-    const actor = snap.exists ? { uid, ...snap.data() } : null;
-    if (actor?.role !== "lab_assistant") {
-      fail("permission-denied", "Hanya Aslab yang dapat melihat rekap ini.");
-    }
-    return actor;
-  }
-
-  function requireCourse(actor, courseId) {
-    if (
-      actor?.role !== "lab_assistant" ||
-      !text(courseId) ||
-      !values(actor.managedCourseIds).includes(courseId)
-    ) {
-      fail(
-        "permission-denied",
-        "Anda tidak ditugaskan pada mata kuliah ini.",
-      );
-    }
-  }
-
-  async function readLab(tx, actor, labId, active = true) {
-    const ref = labs.doc(labId);
-    const snap = await tx.get(ref);
-    if (!snap.exists) fail("not-found", "Laboratorium tidak ditemukan.");
-    const lab = snap.data();
-    requireCourse(actor, lab.courseId);
-    if (active && lab.isActive !== true) {
-      fail("failed-precondition", "Laboratorium tujuan tidak aktif.");
-    }
-    return { ref, lab };
+  /** Satu Aslab mengelola seluruh kelas dan lab, tanpa cakupan mata kuliah. */
+  async function requireAslab(
+    uid,
+    message = "Hanya Aslab yang dapat melihat rekap ini.",
+  ) {
+    await requireRole(uid, ["lab_assistant"], message);
   }
 
   async function resolveStudentByEmail(uid, data) {
@@ -304,7 +284,6 @@ export function createBackendActions({
   }
 
   async function importLab(uid, data) {
-    const courseId = text(data?.courseId);
     const input = data?.input ?? {};
     const name = text(input.name);
     const building = text(input.building);
@@ -331,11 +310,9 @@ export function createBackendActions({
       );
     }
 
+    await requireAslab(uid, "Hanya Aslab yang dapat mengimpor lab.");
     return db.runTransaction(async (tx) => {
-      requireCourse((await tx.get(users.doc(uid))).data(), courseId);
-      const known = await tx.get(
-        labs.where("courseId", "==", courseId).where("name", "==", name),
-      );
+      const known = await tx.get(labs.where("name", "==", name));
       const sameBuilding = known.docs.filter(
         (item) =>
           text(item.get("building")).toLowerCase() === building.toLowerCase(),
@@ -349,19 +326,11 @@ export function createBackendActions({
       const ref =
         sameBuilding[0]?.ref ??
         labs.doc(
-          "import_" +
-            digest(courseId, name.toLowerCase(), building.toLowerCase()),
+          "import_" + digest(name.toLowerCase(), building.toLowerCase()),
         );
-      const existing = (await tx.get(ref)).data();
-      if (existing && existing.courseId !== courseId) {
-        fail(
-          "permission-denied",
-          "Lab berada di luar mata kuliah yang ditugaskan.",
-        );
-      }
+      const existing = (await tx.get(ref)).exists;
       const now = new Date().toISOString();
       const payload = {
-        courseId,
         name,
         building,
         description: description || null,
@@ -370,23 +339,29 @@ export function createBackendActions({
         isActive,
         updatedAt: now,
       };
-      if (existing) tx.update(ref, payload);
-      else
-        tx.create(ref, {
+      // Lab hanya data tempat: field mata kuliah dan toleransi lama dibuang.
+      if (existing) {
+        tx.update(ref, {
           ...payload,
-          courseCode: courseId,
-          createdBy: uid,
-          createdAt: now,
+          courseId: FieldValue.delete(),
+          courseCode: FieldValue.delete(),
+          lateToleranceMinutes: FieldValue.delete(),
         });
+      } else {
+        tx.create(ref, { ...payload, createdBy: uid, createdAt: now });
+      }
       return { labId: ref.id };
     });
   }
 
   async function deleteLabSafely(uid, data) {
     const labId = docId(data?.labId);
+    await requireAslab(uid, "Hanya Aslab yang dapat menghapus lab.");
     return db.runTransaction(async (tx) => {
-      const actor = (await tx.get(users.doc(uid))).data();
-      const { ref, lab } = await readLab(tx, actor, labId, false);
+      const ref = labs.doc(labId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) fail("not-found", "Laboratorium tidak ditemukan.");
+      const lab = snap.data();
       const checks = [
         sessions.where("labId", "==", labId).limit(1),
         classes.where("labId", "==", labId).limit(1),
@@ -691,20 +666,12 @@ export function createBackendActions({
   }
 
   /**
-   * Rekap presensi untuk seluruh mata kuliah yang dikelola Aslab. Dokumen
-   * attendance tidak bisa dibaca klien karena aturan Firestore membatasi
-   * aksesnya ke asprak penanggung jawab sesi (#85).
+   * Rekap presensi seluruh sesi dalam periode. Dokumen attendance tidak bisa
+   * dibaca klien karena aturan Firestore membatasi aksesnya ke asprak
+   * penanggung jawab sesi (#85).
    */
   async function getAslabAttendanceAnalytics(uid, body) {
-    const actor = await requireAslab(uid);
-    const courseIds = [...new Set(values(body?.courseIds).map(text))].filter(
-      Boolean,
-    );
-    const managed = values(actor.managedCourseIds);
-    if (!courseIds.length || courseIds.some((id) => !managed.includes(id))) {
-      fail("permission-denied", "Mata kuliah di luar cakupan Aslab.");
-    }
-
+    await requireAslab(uid);
     const fromIso = text(body?.fromIso);
     const toIso = text(body?.toIso);
     const from = Date.parse(fromIso);
@@ -719,24 +686,17 @@ export function createBackendActions({
       fail("invalid-argument", "Rentang periode tidak valid.");
     }
 
-    const sessionSnapshots = await Promise.all(
-      chunk(courseIds).map((valuesChunk) =>
-        sessions
-          .where("courseCode", "in", valuesChunk)
-          .where("startsAt", ">=", fromIso)
-          .where("startsAt", "<", toIso)
-          .get(),
-      ),
-    );
-    const sessionList = uniqueById(
-      sessionSnapshots.flatMap((snap) => snap.docs.map(withId)),
-    );
+    const sessionSnap = await sessions
+      .where("startsAt", ">=", fromIso)
+      .where("startsAt", "<", toIso)
+      .get();
+    const sessionList = sessionSnap.docs.map(withId);
     const sessionIds = sessionList.map((item) => item.id);
     const [attendanceList, leaveList, labList, classList] = await Promise.all([
       readByField(attendance, "sessionId", sessionIds),
       readByField(leaveRequests, "sessionId", sessionIds),
-      readByField(labs, "courseId", courseIds),
-      readByField(classes, "courseCode", courseIds),
+      readByIds(db, labs, sessionList.map((item) => item.labId)),
+      readByIds(db, classes, sessionList.map((item) => item.classId)),
     ]);
 
     return buildAslabAnalytics({
@@ -750,22 +710,11 @@ export function createBackendActions({
   }
 
   async function getAslabAttendanceRoster(uid, body) {
-    const actor = await requireAslab(uid);
+    await requireAslab(uid);
     const sessionId = docId(body?.sessionId);
     const snap = await sessions.doc(sessionId).get();
     if (!snap.exists) fail("not-found", "Sesi tidak ditemukan.");
     const sessionData = withId(snap);
-
-    let courseCode = text(sessionData.courseCode);
-    if (!courseCode && sessionData.classId) {
-      const classSnap = await classes.doc(docId(sessionData.classId)).get();
-      if (classSnap.exists) courseCode = text(classSnap.get("courseCode"));
-    }
-    if (!courseCode && sessionData.labId) {
-      const labSnap = await labs.doc(docId(sessionData.labId)).get();
-      if (labSnap.exists) courseCode = text(labSnap.get("courseId"));
-    }
-    requireCourse(actor, courseCode);
 
     const [attendanceSnap, leaveSnap] = await Promise.all([
       attendance.where("sessionId", "==", sessionId).get(),
