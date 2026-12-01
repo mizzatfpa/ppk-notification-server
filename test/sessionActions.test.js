@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  LATE_CHECK_IN_MS,
   OPEN_EARLY_MS,
   closeExpiredSession,
   dueSessionIds,
@@ -70,32 +69,47 @@ test("openSessionPatch menolak konflik sesi open asprak yang sama", () => {
   );
 });
 
-test("closeExpiredSession menutup setelah 10 menit dari endsAt", () => {
+test("closeExpiredSession menutup sesi open tepat pada jam selesai", () => {
   const open = { ...scheduled, status: "open" };
-  assert.equal(closeExpiredSession(open, endsAtMs), null);
-  assert.equal(closeExpiredSession(open, endsAtMs + LATE_CHECK_IN_MS - 1), null);
-  assert.deepEqual(closeExpiredSession(open, endsAtMs + LATE_CHECK_IN_MS), {
+  assert.equal(closeExpiredSession(open, endsAtMs - 1), null);
+  assert.deepEqual(closeExpiredSession(open, endsAtMs), {
     status: "closed",
-    closedAt: "2026-11-29T10:10:00.000Z",
+    closedAt: "2026-11-29T10:00:00.000Z",
   });
-  assert.equal(closeExpiredSession(scheduled, endsAtMs + LATE_CHECK_IN_MS), null);
   const closed = { ...open, status: "closed" };
-  assert.equal(closeExpiredSession(closed, endsAtMs + LATE_CHECK_IN_MS), null);
+  assert.equal(closeExpiredSession(closed, endsAtMs), null);
+  assert.equal(closeExpiredSession({ ...open, status: "cancelled" }, endsAtMs), null);
 });
 
-test("dueSessionIds hanya memilih sesi open yang lewat batas tutup", () => {
+test("closeExpiredSession menandai sesi yang tidak dibuka sebagai terlewat", () => {
+  assert.equal(closeExpiredSession(scheduled, endsAtMs - 1), null);
+  assert.deepEqual(closeExpiredSession(scheduled, endsAtMs), {
+    status: "missed",
+    missedAt: "2026-11-29T10:00:00.000Z",
+  });
+});
+
+test("dueSessionIds memilih sesi open dan scheduled yang lewat jam selesai", () => {
   const open = { ...scheduled, status: "open" };
   const later = { ...open, endsAtMs: endsAtMs + 60 * 60_000 };
   const sessions = new Map([
     ["due", open],
     ["closed", { ...open, status: "closed" }],
-    ["scheduled", scheduled],
+    ["missed", scheduled],
     ["later", later],
   ]);
-  assert.deepEqual(dueSessionIds(sessions, endsAtMs + LATE_CHECK_IN_MS), [
-    "due",
-  ]);
-  assert.deepEqual(dueSessionIds([], endsAtMs + LATE_CHECK_IN_MS), []);
+  assert.deepEqual(dueSessionIds(sessions, endsAtMs), ["due", "missed"]);
+  assert.deepEqual(dueSessionIds([], endsAtMs), []);
+});
+
+test("openSessionPatch: Aslab membuka atas nama Asprak, batas satu sesi milik Asprak", () => {
+  const session = { ...scheduled, assistantIds: ["aslab", "asprak-1"] };
+  const asprakOpen = { ...scheduled, id: "s2", status: "open", assistantIds: ["aslab", "asprak-1"] };
+  const otherOpen = { ...asprakOpen, assistantIds: ["aslab", "asprak-2"] };
+  assert.ok(openSessionPatch(session, now, [otherOpen], "aslab", true).patch);
+  assert.deepEqual(openSessionPatch(session, now, [asprakOpen], "aslab", true), {
+    error: "active_session_conflict",
+  });
 });
 
 test("classSessionPatch menyalin roster dan toleransi dari kelas", () => {

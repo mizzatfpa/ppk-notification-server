@@ -595,7 +595,8 @@ async function handleOpenSession(req, res) {
     const snap = await transaction.get(sessionRef);
     if (!snap.exists) return { error: "session_not_found" };
     const session = { id: snap.id, ...snap.data() };
-    if (!(session.assistantIds || []).includes(uid)) {
+    const isAslab = role === "lab_assistant";
+    if (!isAslab && !(session.assistantIds || []).includes(uid)) {
       return { error: "forbidden" };
     }
 
@@ -613,7 +614,13 @@ async function handleOpenSession(req, res) {
       id: doc.id,
       ...doc.data(),
     }));
-    const outcome = openSessionPatch(session, Date.now(), openSessions, uid);
+    const outcome = openSessionPatch(
+      session,
+      Date.now(),
+      openSessions,
+      uid,
+      isAslab,
+    );
     if (outcome.error) return outcome;
 
     transaction.update(sessionRef, { ...outcome.patch, ...classPatch });
@@ -642,11 +649,11 @@ async function findDueSessionIds() {
   if (ready.sessions && !watchFailed.sessions) {
     return dueSessionIds(previous.sessions, now);
   }
-  // Hanya sesi open: filter endsAt saja juga membaca sesi lampau yang sudah
-  // closed. Tanpa limit agar sesi open terbaru tetap ikut ditutup.
+  // Filter status saja: filter endsAt juga membaca sesi lampau yang sudah
+  // closed. Tanpa limit agar sesi terbaru tetap ikut diproses.
   const snap = await db
     .collection("sessions")
-    .where("status", "==", "open")
+    .where("status", "in", ["open", "scheduled"])
     .get();
   return dueSessionIds(
     snap.docs.map((doc) => [doc.id, doc.data()]),
@@ -654,7 +661,7 @@ async function findDueSessionIds() {
   );
 }
 
-/** Tutup sesi open yang sudah melewati endsAt + toleransi 10 menit. */
+/** Tutup sesi open dan tandai sesi terlewat yang sudah melewati endsAt. */
 async function closeExpiredSessions() {
   if (sessionCloseRunning) return;
   sessionCloseRunning = true;

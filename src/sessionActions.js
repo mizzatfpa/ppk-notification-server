@@ -1,5 +1,4 @@
 export const OPEN_EARLY_MS = 15 * 60_000;
-export const LATE_CHECK_IN_MS = 10 * 60_000;
 
 const values = (value) => (Array.isArray(value) ? value : []);
 
@@ -12,6 +11,7 @@ export function openSessionPatch(
   nowMs = Date.now(),
   openSessions = [],
   actorUid = "",
+  actorIsAslab = false,
 ) {
   if (!session) return { error: "session_not_found" };
   if (session.status !== "scheduled") return { error: "invalid_status" };
@@ -33,15 +33,22 @@ export function openSessionPatch(
     return { error: "outside_window" };
   }
 
+  // Aslab membuka atas nama Asprak: batas satu sesi terbuka berlaku untuk
+  // Asprak kelas, bukan untuk Aslab yang mengelola semua kelas.
+  const limitedUids = actorIsAslab
+    ? values(session.assistantIds).filter((id) => id !== actorUid)
+    : [actorUid].filter(Boolean);
   if (
-    actorUid &&
     openSessions.some(
       (other) =>
         other &&
         other.id !== session.id &&
         other.status === "open" &&
-        (values(other.assistantIds).includes(actorUid) ||
-          other.assistantUid === actorUid),
+        limitedUids.some(
+          (uid) =>
+            values(other.assistantIds).includes(uid) ||
+            other.assistantUid === uid,
+        ),
     )
   ) {
     return { error: "active_session_conflict" };
@@ -56,15 +63,23 @@ export function openSessionPatch(
   };
 }
 
-/** Sesi open ditutup setelah toleransi presensi 10 menit dari endsAt. */
+/**
+ * Pada jam selesai: sesi open ditutup, sesi yang tidak pernah dibuka menjadi
+ * terlewat (`missed`) agar muncul di dashboard Aslab untuk dibuatkan pengganti.
+ */
 export function closeExpiredSession(session, nowMs = Date.now()) {
-  if (!session || session.status !== "open") return null;
+  if (session?.status !== "open" && session?.status !== "scheduled") {
+    return null;
+  }
   const ends =
     typeof session.endsAtMs === "number"
       ? session.endsAtMs
       : Date.parse(session.endsAt);
-  if (!Number.isFinite(ends) || ends + LATE_CHECK_IN_MS > nowMs) return null;
-  return { status: "closed", closedAt: new Date(nowMs).toISOString() };
+  if (!Number.isFinite(ends) || ends > nowMs) return null;
+  const at = new Date(nowMs).toISOString();
+  return session.status === "open"
+    ? { status: "closed", closedAt: at }
+    : { status: "missed", missedAt: at };
 }
 
 /** ID sesi yang sudah waktunya ditutup otomatis dari pasangan [id, data]. */
