@@ -6,7 +6,6 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 const QR_SLOT_MS = 30_000;
 const QR_MAX_AGE_MS = QR_SLOT_MS;
 const EARLY_CHECK_IN_MS = 15 * 60_000;
-const LATE_CHECK_IN_MS = 10 * 60_000;
 const MAX_LOCATION_ACCURACY_M = 100;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SLOT_PATTERN = /^\d{12,15}$/;
@@ -93,7 +92,7 @@ function withinCheckInWindow(session, nowMs = Date.now()) {
     Number.isFinite(end) &&
     end > start &&
     nowMs >= start - EARLY_CHECK_IN_MS &&
-    nowMs <= end + LATE_CHECK_IN_MS
+    nowMs <= end
   );
 }
 
@@ -176,7 +175,6 @@ const finiteOrNull = (value) => {
 
 export {
   EARLY_CHECK_IN_MS,
-  LATE_CHECK_IN_MS,
   QR_SLOT_MS,
   SESSION_ID_PATTERN,
   digest,

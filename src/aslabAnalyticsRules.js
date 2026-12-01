@@ -6,6 +6,8 @@
 
 const DEFAULT_TOLERANCE_MINUTES = 15;
 const PREVIEW_LIMIT = 3;
+// Asumsi 31: sesi dibatalkan atau terlewat tidak dihitung dalam rekap.
+const UNCOUNTED_STATUSES = new Set(["cancelled", "missed"]);
 const TREND_LIMIT = 7;
 
 const str = (value) => (typeof value === "string" ? value : "");
@@ -147,12 +149,14 @@ export function buildAslabAnalytics({ sessions, attendance, leaves, labs, classe
       attendees: attendanceBySession.get(str(session.id)) ?? [],
       leaves: leavesBySession.get(str(session.id)) ?? [],
     });
-    addCounts(totals, summary);
-
-    const day = str(session.startsAt).slice(0, 10);
-    const dayCounts = trendByDay.get(day) ?? emptyCounts();
-    addCounts(dayCounts, summary);
-    trendByDay.set(day, dayCounts);
+    const counted = !UNCOUNTED_STATUSES.has(str(session.status));
+    if (counted) {
+      addCounts(totals, summary);
+      const day = str(session.startsAt).slice(0, 10);
+      const dayCounts = trendByDay.get(day) ?? emptyCounts();
+      addCounts(dayCounts, summary);
+      trendByDay.set(day, dayCounts);
+    }
 
     const assistantIds = [
       ...new Set([...list(session.assistantIds), ...list(cls?.assistantIds)]),
@@ -196,7 +200,7 @@ export function buildAslabAnalytics({ sessions, attendance, leaves, labs, classe
     group.studentPreview = [
       ...new Set([...group.studentPreview, ...attendeePreview]),
     ].slice(0, PREVIEW_LIMIT);
-    addCounts(group.totals, summary);
+    if (counted) addCounts(group.totals, summary);
     group.sessions.push(item);
     byLab.set(labId, group);
   });

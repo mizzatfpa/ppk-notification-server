@@ -121,4 +121,23 @@ describe("buildAslabAnalytics (#85)", () => {
     assert.equal(result.trend.length, 2);
     assert.equal(result.trend[0].day, "2026-11-26");
   });
+
+  it("tidak menghitung sesi dibatalkan atau terlewat dalam rekap", () => {
+    const result = buildAslabAnalytics({
+      sessions: ["missed", "cancelled"].map((status) =>
+        session(status, { id: status, status, participantIds: ["s1"] }),
+      ),
+      attendance: [],
+      leaves: [],
+      labs: [{ id: "lab-a", name: "Lab A" }],
+      classes: [],
+      range: {
+        start: "2026-11-23T00:00:00.000Z",
+        end: "2026-11-30T00:00:00.000Z",
+      },
+    });
+    assert.equal(result.totals.absent, 0);
+    assert.equal(result.labs[0].totals.absent, 0);
+    assert.equal(result.labs[0].sessions.length, 2);
+  });
 });
