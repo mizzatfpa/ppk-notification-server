@@ -76,7 +76,6 @@ if (!process.env.ATTENDANCE_QR_SECRET) {
 }
 const actions = createBackendActions({
   db,
-  auth: admin.auth(),
   FieldValue,
   qrSecret: process.env.ATTENDANCE_QR_SECRET || "ppk-qr-local-secret",
   midtransKey: process.env.MIDTRANS_SERVER_KEY || "",
@@ -472,12 +471,10 @@ async function verifyBearer(req) {
 }
 
 const ACTION_PATHS = {
-  "/changeLabAssignment": "changeLabAssignment",
   "/createFineCheckout": "createFineCheckout",
   "/deleteLabSafely": "deleteLabSafely",
   "/getAslabAttendanceAnalytics": "getAslabAttendanceAnalytics",
   "/getAslabAttendanceRoster": "getAslabAttendanceRoster",
-  "/getLabSessionRoster": "getLabSessionRoster",
   "/importLab": "importLab",
   "/issueAttendanceQr": "issueAttendanceQr",
   "/resolveStudentByEmail": "resolveStudentByEmail",

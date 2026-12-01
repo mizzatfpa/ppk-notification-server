@@ -11,10 +11,8 @@ import {
   isLeaveBlockingCheckIn,
   issueQrToken,
   mapMidtransStatus,
-  matchingCourse,
   midtransAuth,
   midtransSignature,
-  sessionRoster,
   text,
   validateQrCheckIn,
   values,
@@ -115,7 +113,6 @@ function qrFailure(reason) {
  */
 export function createBackendActions({
   db,
-  auth,
   FieldValue,
   qrSecret,
   midtransKey,
@@ -125,7 +122,6 @@ export function createBackendActions({
   const labs = db.collection("labs");
   const classes = db.collection("classes");
   const sessions = db.collection("sessions");
-  const assignments = db.collection("labAssignments");
   const attendance = db.collection("attendance");
   const leaveRequests = db.collection("leave_requests");
   const fines = db.collection("fines");
@@ -172,73 +168,6 @@ export function createBackendActions({
     return { ref, lab };
   }
 
-  async function resolveUser(tx, identifier, role) {
-    const value = text(identifier);
-    if (!value || value.length > 254) {
-      fail("invalid-argument", "Masukkan email atau NIM yang valid.");
-    }
-    if (value.includes("@")) {
-      let account;
-      try {
-        account = await auth.getUserByEmail(value.toLowerCase());
-      } catch (error) {
-        if (
-          error?.code === "auth/user-not-found" ||
-          error?.code === "auth/invalid-email"
-        ) {
-          fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-        }
-        throw error;
-      }
-      const profile = await tx.get(users.doc(account.uid));
-      if (account.disabled || profile.get("role") !== role) {
-        fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-      }
-      return profile;
-    }
-    const snap = await tx.get(
-      users
-        .where("nim", "==", value.toUpperCase())
-        .where("role", "==", role)
-        .limit(2),
-    );
-    if (snap.empty) {
-      fail("not-found", "Akun dengan peran yang sesuai tidak ditemukan.");
-    }
-    if (snap.size !== 1) {
-      fail(
-        "failed-precondition",
-        "Identitas belum unik. Gunakan email akun.",
-      );
-    }
-    return snap.docs[0];
-  }
-
-  async function labRosterDocs(tx, labId, lab, field, userId, remove) {
-    const [scheduled, groups] = await Promise.all([
-      tx.get(
-        sessions
-          .where("labId", "==", labId)
-          .where("status", "==", "scheduled")
-          .limit(451),
-      ),
-      tx.get(classes.where("labId", "==", labId).limit(451)),
-    ]);
-    const related = [...scheduled.docs, ...groups.docs].filter((item) => {
-      const data = item.data();
-      const correctCourse =
-        !text(data.courseCode) || matchingCourse(lab, data);
-      return correctCourse && (!remove || values(data[field]).includes(userId));
-    });
-    if (scheduled.size > 450 || groups.size > 450) {
-      fail(
-        "resource-exhausted",
-        "Terlalu banyak sesi atau kelas untuk satu perubahan.",
-      );
-    }
-    return related;
-  }
-
   async function resolveStudentByEmail(uid, data) {
     await requireRole(uid, ["assistant", "lab_assistant"], "Hanya asisten yang bisa mencari praktikan.");
     const typed = text(data?.email);
@@ -259,43 +188,6 @@ export function createBackendActions({
       };
     }
     fail("not-found", "Praktikan dengan email itu tidak ditemukan.");
-  }
-
-  async function getLabSessionRoster(uid, data) {
-    const labId = docId(data?.labId);
-    const classId = docId(data?.classId);
-    const [actor, group, lab] = await db.getAll(
-      users.doc(uid),
-      classes.doc(classId),
-      labs.doc(labId),
-    );
-    if (
-      !["assistant", "lab_assistant"].includes(actor.get("role")) ||
-      !values(group.get("assistantIds")).includes(uid)
-    ) {
-      fail("permission-denied", "Anda tidak ditugaskan pada kelas ini.");
-    }
-    if (!lab.exists || lab.get("isActive") !== true) {
-      fail("failed-precondition", "Pilih laboratorium yang aktif.");
-    }
-    if (!matchingCourse(lab.data(), group.data())) {
-      fail(
-        "failed-precondition",
-        "Laboratorium berasal dari mata kuliah lain.",
-      );
-    }
-    const courseId = text(lab.get("courseId"));
-    const related = courseId
-      ? (await assignments.where("courseId", "==", courseId).get()).docs
-      : [];
-    return {
-      ...sessionRoster(
-        group.data(),
-        labId,
-        related.map((item) => item.data()),
-      ),
-      courseCode: text(group.get("courseCode")),
-    };
   }
 
   async function issueAttendanceQr(uid, data) {
@@ -490,75 +382,6 @@ export function createBackendActions({
     });
   }
 
-  async function changeLabAssignment(uid, data) {
-    const { action, identifier } = data ?? {};
-    if (!["participant", "assistant", "move"].includes(action)) {
-      fail("invalid-argument", "Jenis penempatan tidak valid.");
-    }
-    const labId = docId(data?.labId);
-    const sourceId = action === "move" ? docId(data?.fromLabId) : null;
-    if (sourceId === labId) {
-      fail("invalid-argument", "Pilih lab tujuan yang berbeda.");
-    }
-    const kind = action === "assistant" ? "assistant" : "participant";
-    const role = kind === "assistant" ? "assistant" : "student";
-
-    return db.runTransaction(async (tx) => {
-      const actor = (await tx.get(users.doc(uid))).data();
-      const { lab } = await readLab(tx, actor, labId);
-      const source = sourceId ? await readLab(tx, actor, sourceId, false) : null;
-      if (source && source.lab.courseId !== lab.courseId) {
-        fail(
-          "failed-precondition",
-          "Pemindahan hanya berlaku dalam mata kuliah yang sama.",
-        );
-      }
-      const user = await resolveUser(tx, identifier, role);
-      const ref = assignments.doc(
-        digest(kind, kind === "assistant" ? labId : lab.courseId, user.id),
-      );
-      const previous = (await tx.get(ref)).data();
-      const field = kind === "assistant" ? "assistantIds" : "participantIds";
-      if (source && previous?.labId !== sourceId) {
-        fail("failed-precondition", "Praktikan tidak terdaftar pada lab asal.");
-      }
-      if (!source && previous && previous.labId !== labId) {
-        fail(
-          "failed-precondition",
-          "Praktikan sudah ditempatkan. Gunakan fitur pemindahan lab.",
-        );
-      }
-      const [targetDocs, sourceDocs] = await Promise.all([
-        labRosterDocs(tx, labId, lab, field, user.id, false),
-        source
-          ? labRosterDocs(tx, sourceId, source.lab, field, user.id, true)
-          : [],
-      ]);
-      if (targetDocs.length + sourceDocs.length > 450) {
-        fail(
-          "resource-exhausted",
-          "Terlalu banyak roster untuk satu perubahan.",
-        );
-      }
-
-      tx.set(ref, {
-        courseId: lab.courseId,
-        labId,
-        userId: user.id,
-        assignmentType: kind,
-        updatedBy: uid,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      for (const item of targetDocs) {
-        tx.update(item.ref, { [field]: FieldValue.arrayUnion(user.id) });
-      }
-      for (const item of sourceDocs) {
-        tx.update(item.ref, { [field]: FieldValue.arrayRemove(user.id) });
-      }
-      return { uid: user.id, labId };
-    });
-  }
-
   async function deleteLabSafely(uid, data) {
     const labId = docId(data?.labId);
     return db.runTransaction(async (tx) => {
@@ -567,18 +390,17 @@ export function createBackendActions({
       const checks = [
         sessions.where("labId", "==", labId).limit(1),
         classes.where("labId", "==", labId).limit(1),
-        assignments.where("labId", "==", labId).limit(1),
       ];
       if (text(lab.name)) checks.push(sessions.where("lab", "==", lab.name));
       const results = await Promise.all(checks.map((query) => tx.get(query)));
-      const exactReference = results.slice(0, 3).some((item) => !item.empty);
-      const legacyReference = results[3]?.docs.some(
+      const exactReference = results.slice(0, 2).some((item) => !item.empty);
+      const legacyReference = results[2]?.docs.some(
         (item) => !text(item.get("labId")),
       );
       if (exactReference || legacyReference) {
         fail(
           "failed-precondition",
-          "Lab masih tercatat pada sesi, kelas, atau penempatan. Nonaktifkan untuk menjaga riwayat.",
+          "Lab masih tercatat pada sesi atau kelas. Nonaktifkan untuk menjaga riwayat.",
           "lab_in_use",
         );
       }
@@ -969,12 +791,10 @@ export function createBackendActions({
   }
 
   return {
-    changeLabAssignment,
     createFineCheckout,
     deleteLabSafely,
     getAslabAttendanceAnalytics,
     getAslabAttendanceRoster,
-    getLabSessionRoster,
     importLab,
     issueAttendanceQr,
     midtransWebhook,
