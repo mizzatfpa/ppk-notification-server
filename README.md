@@ -26,8 +26,11 @@ Listener sengaja dibatasi agar initial snapshot tidak membaca seluruh riwayat:
 | `fines`               | `status == unpaid`                 | Hanya denda baru `unpaid` yang memicu notifikasi     |
 | `leave_requests`      | `status == pending`                | Keputusan keluar dari query sebagai `removed` dengan data terbaru |
 | `payment_transactions`| tidak dipantau                     | Hanya ditulis worker ini; notifikasi dikirim langsung dari aksi pembayaran |
+| `push_delivery`       | `dueAt >= 0`                       | Timer hanya query bila ada job yang jatuh tempo     |
 
-Dokumen yang masuk ke query karena statusnya berubah (misalnya pengajuan izin ditolak lalu diajukan ulang) tidak memicu notifikasi "baru": `createTime` dan `updateTime`-nya berbeda. Query auto-close sesi hanya membaca maksimal 100 sesi `status == open` (index otomatis Firestore), lalu menyaring `endsAt` di memori. Dengan begitu sesi historis yang sudah `closed` tidak ikut dibaca setiap menit dan tidak ada index komposit baru yang perlu dideploy.
+Dokumen yang masuk ke query karena statusnya berubah (misalnya pengajuan izin ditolak lalu diajukan ulang) tidak memicu notifikasi "baru": `createTime` dan `updateTime`-nya berbeda.
+
+Auto-close sesi memakai cache listener `sessions`; query `status == open` hanya dipakai sebelum listener siap atau setelah listener error. Antrean push memakai listener `push_delivery` untuk menyimpan `dueAt`, sehingga timer tidak melakukan query saat antrean sepi. `enqueue` tetap memaksa proses agar push baru langsung dikirim. Semua query hanya memakai field tunggal yang diindeks otomatis, jadi tidak ada aturan atau index komposit baru yang perlu dideploy.
 
 ## Penyiapan (WSL/Linux)
 

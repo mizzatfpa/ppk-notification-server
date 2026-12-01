@@ -15,6 +15,7 @@ import {
 } from "./pushEvents.js";
 import {
   closeExpiredSession,
+  dueSessionIds,
   openSessionPatch,
   sessionRoster,
   toleranceForLab,
@@ -101,6 +102,10 @@ const previous = {
   fines: new Map(),
 };
 const ready = Object.fromEntries(
+  Object.keys(previous).map((name) => [name, false]),
+);
+// Listener yang error berhenti permanen; cache-nya tidak lagi bisa dipercaya.
+const watchFailed = Object.fromEntries(
   Object.keys(previous).map((name) => [name, false]),
 );
 let queueRunning = false;
@@ -216,7 +221,7 @@ async function enqueue(eventId, eventTime, notices, source) {
   }
   const failure = (await Promise.all(writes)).find(Boolean);
   if (failure) throw failure;
-  void processQueue();
+  void processQueue({ force: true });
 }
 
 async function callExpo(endpoint, body) {
@@ -352,8 +357,41 @@ async function deliver(ref, reads) {
   }
 }
 
-async function processQueue() {
+// dueAt setiap job yang belum selesai (`finish` menghapus field-nya). Dijaga
+// listener agar timer per menit tidak membayar query kosong saat antrean sepi.
+const pendingDueAt = new Map();
+let pendingWatch = "loading"; // "loading" | "ready" | "failed"
+
+function watchPendingJobs() {
+  return jobs.where("dueAt", ">=", 0).onSnapshot(
+    (snap) => {
+      for (const change of snap.docChanges()) {
+        if (change.type === "removed") pendingDueAt.delete(change.doc.id);
+        else pendingDueAt.set(change.doc.id, change.doc.get("dueAt"));
+      }
+      pendingWatch = "ready";
+    },
+    (err) => {
+      pendingWatch = "failed";
+      console.error("[watch] push_delivery error", err);
+    },
+  );
+}
+
+function hasDueJob(nowMs) {
+  for (const dueAt of pendingDueAt.values()) {
+    if (dueAt <= nowMs) return true;
+  }
+  return false;
+}
+
+/** `force` dipakai `enqueue`: job baru mungkin belum sampai ke listener. */
+async function processQueue({ force = false } = {}) {
   if (queueRunning) return;
+  if (!force && pendingWatch === "ready" && !hasDueJob(Date.now())) {
+    lastQueueAt = new Date().toISOString();
+    return;
+  }
   queueRunning = true;
   try {
     const due = await jobs
@@ -615,26 +653,41 @@ async function handleOpenSession(req, res) {
   sendJson(res, 200, { ok: true, sessionId });
 }
 
+/**
+ * Sesi yang perlu ditutup. Watcher `sessions` sudah menyimpan semua sesi di
+ * memori, jadi pengecekan per menit tidak membaca Firestore; query hanya
+ * dipakai sebelum watcher siap atau setelah watcher gagal.
+ */
+async function findDueSessionIds() {
+  const now = Date.now();
+  if (ready.sessions && !watchFailed.sessions) {
+    return dueSessionIds(previous.sessions, now);
+  }
+  // Hanya sesi open: filter endsAt saja juga membaca sesi lampau yang sudah
+  // closed. Tanpa limit agar sesi open terbaru tetap ikut ditutup.
+  const snap = await db
+    .collection("sessions")
+    .where("status", "==", "open")
+    .get();
+  return dueSessionIds(
+    snap.docs.map((doc) => [doc.id, doc.data()]),
+    now,
+  );
+}
+
 /** Tutup sesi open yang sudah melewati endsAt + toleransi 10 menit. */
 async function closeExpiredSessions() {
   if (sessionCloseRunning) return;
   sessionCloseRunning = true;
   try {
-    // Filter status wajib: tanpa ini query terus membaca sesi lama yang sudah
-    // closed setiap menit. Sesi open jumlahnya kecil dan `closeExpiredSession`
-    // menyaring endsAt di memori, jadi tidak perlu index komposit.
-    const snap = await db
-      .collection("sessions")
-      .where("status", "==", "open")
-      .limit(100)
-      .get();
     let closed = 0;
-    for (const doc of snap.docs) {
+    for (const id of await findDueSessionIds()) {
+      const ref = db.collection("sessions").doc(id);
       const didClose = await db.runTransaction(async (transaction) => {
-        const fresh = await transaction.get(doc.ref);
+        const fresh = await transaction.get(ref);
         const patch = closeExpiredSession(fresh.data(), Date.now());
         if (!patch) return false;
-        transaction.update(doc.ref, patch);
+        transaction.update(ref, patch);
         return true;
       });
       if (didClose) closed += 1;
@@ -736,11 +789,15 @@ function watchCollection(name) {
         }
       }
     },
-    (err) => console.error(`[watch] ${name} error`, err),
+    (err) => {
+      watchFailed[name] = true;
+      console.error(`[watch] ${name} error`, err);
+    },
   );
 }
 
 const unsubs = Object.keys(handlers).map(watchCollection);
+unsubs.push(watchPendingJobs());
 const queueTimer = setInterval(() => void processQueue(), queueInterval);
 queueTimer.unref();
 const sessionCloseTimer = setInterval(
