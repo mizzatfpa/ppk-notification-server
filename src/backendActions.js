@@ -18,6 +18,8 @@ import {
   withinCheckInWindow,
 } from "./backendRules.js";
 import {
+  SNAP_EXPIRY_MINUTES,
+  checkoutDecision,
   midtransAuth,
   midtransSignatureMatches,
   webhookTransition,
@@ -480,6 +482,7 @@ export function createBackendActions({
         email: user.email || undefined,
       },
       callbacks: { finish: "ppkmobile://payment-finish" },
+      expiry: { unit: "minutes", duration: SNAP_EXPIRY_MINUTES },
     };
     const res = await fetch(MIDTRANS_SNAP_URL, {
       method: "POST",
@@ -525,53 +528,67 @@ export function createBackendActions({
     if (!fineId) fail("invalid-argument", "fineId wajib.");
     const fineRef = fines.doc(fineId);
 
-    const result = await db.runTransaction(async (tx) => {
-      const fineSnap = await tx.get(fineRef);
-      if (!fineSnap.exists) fail("not-found", "Tagihan tidak ditemukan.");
-      const fine = { id: fineSnap.id, ...fineSnap.data() };
-      if (fine.studentId !== uid) fail("permission-denied", "Bukan tagihan Anda.");
-      if (fine.status === "paid") fail("failed-precondition", "Tagihan sudah dibayar.");
-      if (fine.status === "waived") {
-        fail("failed-precondition", "Tagihan sudah dibebaskan.");
-      }
-
-      if (fine.paymentOrderId) {
-        const pendingSnap = await tx.get(transactions.doc(fine.paymentOrderId));
-        if (pendingSnap.exists) {
-          const pending = pendingSnap.data();
-          if (pending.status === "pending" && pending.snapRedirectUrl) {
-            return {
-              orderId: pendingSnap.id,
-              redirectUrl: pending.snapRedirectUrl,
-              reused: true,
-            };
-          }
+    // Maksimal dua putaran: order lama diverifikasi dulu, lalu diputuskan ulang.
+    let result = null;
+    for (let round = 0; round < 2 && !result; round += 1) {
+      const step = await db.runTransaction(async (tx) => {
+        const fineSnap = await tx.get(fineRef);
+        const fine = fineSnap.exists ? { id: fineSnap.id, ...fineSnap.data() } : null;
+        const activeSnap = fine?.paymentOrderId
+          ? await tx.get(transactions.doc(fine.paymentOrderId))
+          : null;
+        const activeTx = activeSnap?.exists
+          ? { id: activeSnap.id, ...activeSnap.data() }
+          : null;
+        const decision = checkoutDecision({
+          fine,
+          uid,
+          activeTx,
+          nowMs: Date.now(),
+        });
+        if (decision.action === "reject") fail(decision.code, decision.message);
+        if (decision.action === "reuse") {
+          return {
+            reused: true,
+            orderId: activeTx.id,
+            redirectUrl: activeTx.snapRedirectUrl,
+          };
         }
-      }
+        if (decision.action === "verify") return { verifyOrderId: activeTx.id };
 
-      const orderId =
-        "fine_" +
-        fineId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 60) +
-        "_" +
-        Date.now();
-      const now = new Date().toISOString();
-      tx.set(transactions.doc(orderId), {
-        fineId,
-        studentId: uid,
-        sessionId: fine.sessionId || null,
-        amount: Math.round(fine.amount),
-        status: "pending",
-        createdAt: now,
-        updatedAt: now,
-        paidAt: null,
-        snapRedirectUrl: null,
-        midtransTransactionId: null,
-        paymentType: null,
-        failureReason: null,
+        const orderId =
+          "fine_" +
+          fineId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 60) +
+          "_" +
+          Date.now();
+        const now = new Date().toISOString();
+        tx.set(transactions.doc(orderId), {
+          fineId,
+          studentId: uid,
+          sessionId: fine.sessionId || null,
+          amount: Math.round(fine.amount),
+          status: "pending",
+          createdAt: now,
+          updatedAt: now,
+          paidAt: null,
+          snapRedirectUrl: null,
+          midtransTransactionId: null,
+          paymentType: null,
+          failureReason: null,
+        });
+        tx.update(fineRef, { paymentOrderId: orderId, updatedAt: now });
+        return { orderId, amount: Math.round(fine.amount), fine };
       });
-      tx.update(fineRef, { paymentOrderId: orderId, updatedAt: now });
-      return { orderId, amount: Math.round(fine.amount), fine };
-    });
+      // Jaringan ke Midtrans di luar transaksi karena transaksi bisa diulang.
+      if (step.verifyOrderId) await syncOrder(step.verifyOrderId);
+      else result = step;
+    }
+    if (!result) {
+      fail(
+        "failed-precondition",
+        "Pembayaran sebelumnya masih diproses. Coba lagi sebentar.",
+      );
+    }
 
     if (result.reused) {
       return { ok: true, orderId: result.orderId, redirectUrl: result.redirectUrl };
