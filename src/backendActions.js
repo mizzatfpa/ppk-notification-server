@@ -485,8 +485,8 @@ export function createBackendActions({
         fail("failed-precondition", "Tagihan sudah dibebaskan.");
       }
 
-      if (fine.pendingOrderId) {
-        const pendingSnap = await tx.get(transactions.doc(fine.pendingOrderId));
+      if (fine.paymentOrderId) {
+        const pendingSnap = await tx.get(transactions.doc(fine.paymentOrderId));
         if (pendingSnap.exists) {
           const pending = pendingSnap.data();
           if (pending.status === "pending" && pending.snapRedirectUrl) {
@@ -519,7 +519,7 @@ export function createBackendActions({
         paymentType: null,
         failureReason: null,
       });
-      tx.update(fineRef, { pendingOrderId: orderId, updatedAt: now });
+      tx.update(fineRef, { paymentOrderId: orderId, updatedAt: now });
       return { orderId, amount: Math.round(fine.amount), fine };
     });
 
@@ -552,7 +552,7 @@ export function createBackendActions({
         updatedAt: failedAt,
       });
       await fines.doc(fineId).update({
-        pendingOrderId: FieldValue.delete(),
+        paymentOrderId: FieldValue.delete(),
         updatedAt: failedAt,
       });
       await notifyPaymentChange({
@@ -640,16 +640,16 @@ export function createBackendActions({
           tx.update(fineRef, {
             status: "paid",
             paidAt,
-            pendingOrderId: FieldValue.delete(),
+            paymentOrderId: FieldValue.delete(),
             updatedAt: now,
           });
         } else if (
           status === "failed" &&
-          fine.pendingOrderId === orderId &&
+          fine.paymentOrderId === orderId &&
           fine.status === "unpaid"
         ) {
           tx.update(fineRef, {
-            pendingOrderId: FieldValue.delete(),
+            paymentOrderId: FieldValue.delete(),
             updatedAt: now,
           });
         }
