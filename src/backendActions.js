@@ -20,7 +20,7 @@ import {
 import {
   mapMidtransStatus,
   midtransAuth,
-  midtransSignature,
+  midtransSignatureMatches,
 } from "./paymentRules.js";
 
 const MIDTRANS_SNAP_URL =
@@ -576,19 +576,7 @@ export function createBackendActions({
   async function midtransWebhook(data) {
     requireMidtransKey();
     const orderId = String(data?.order_id || "");
-    const statusCode = String(data?.status_code || "");
-    const grossAmount = String(data?.gross_amount || "");
-    const signature = String(data?.signature_key || "");
-    if (!orderId || !statusCode || !grossAmount || !signature) {
-      return { status: 400, body: { ok: false, reason: "invalid_argument" } };
-    }
-    const expected = midtransSignature(
-      orderId,
-      statusCode,
-      grossAmount,
-      midtransKey,
-    );
-    if (signature !== expected) {
+    if (!midtransSignatureMatches(data, midtransKey)) {
       console.warn("[midtrans] signature tidak sah", orderId);
       return { status: 403, body: { ok: false, reason: "invalid_signature" } };
     }
