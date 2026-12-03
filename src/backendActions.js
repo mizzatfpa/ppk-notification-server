@@ -11,15 +11,17 @@ import {
   finiteOrNull,
   isLeaveBlockingCheckIn,
   issueQrToken,
-  mapMidtransStatus,
-  midtransAuth,
-  midtransSignature,
   text,
   validateQrCheckIn,
   values,
   verifyQrToken,
   withinCheckInWindow,
 } from "./backendRules.js";
+import {
+  mapMidtransStatus,
+  midtransAuth,
+  midtransSignature,
+} from "./paymentRules.js";
 
 const MIDTRANS_SNAP_URL =
   "https://app.sandbox.midtrans.com/snap/v1/transactions";
