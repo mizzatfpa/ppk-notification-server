@@ -495,6 +495,7 @@ const ACTION_PATHS = {
   "/issueAttendanceQr": "issueAttendanceQr",
   "/resolveStudentByEmail": "resolveStudentByEmail",
   "/submitQrCheckIn": "submitQrCheckIn",
+  "/syncFinePayment": "syncFinePayment",
 };
 
 async function handleAction(req, res, name) {

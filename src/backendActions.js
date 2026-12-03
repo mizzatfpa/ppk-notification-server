@@ -640,6 +640,26 @@ export function createBackendActions({
     }
   }
 
+  /**
+   * Cek status dari aplikasi saat Praktikan kembali dari halaman pembayaran.
+   * Hasilnya tetap dari status resmi Midtrans, bukan dari aplikasi (asumsi 46).
+   */
+  async function syncFinePayment(uid, data) {
+    requireMidtransKey();
+    const fineId = text(data?.fineId);
+    if (!fineId) fail("invalid-argument", "fineId wajib.");
+    const fineRef = fines.doc(fineId);
+    const before = await fineRef.get();
+    if (!before.exists) fail("not-found", "Tagihan tidak ditemukan.");
+    if (before.get("studentId") !== uid) {
+      fail("permission-denied", "Bukan tagihan Anda.");
+    }
+    const orderId = before.get("paymentOrderId");
+    if (orderId) await syncOrder(orderId);
+    const after = await fineRef.get();
+    return { ok: true, fineStatus: after.get("status") };
+  }
+
   async function midtransWebhook(data) {
     requireMidtransKey();
     const orderId = String(data?.order_id || "");
@@ -734,6 +754,7 @@ export function createBackendActions({
     importLab,
     issueAttendanceQr,
     midtransWebhook,
+    syncFinePayment,
     resolveStudentByEmail,
     submitQrCheckIn,
   };
