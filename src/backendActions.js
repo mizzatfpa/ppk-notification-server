@@ -688,6 +688,37 @@ export function createBackendActions({
     return changed;
   }
 
+  /**
+   * Denda dibebaskan saat transaksinya masih menunggu: batalkan di Midtrans
+   * agar Praktikan tidak membayar denda yang sudah tidak berlaku (asumsi 45).
+   * Bila ternyata sudah dibayar, status resmi dicatat sebagai rekonsiliasi.
+   */
+  async function cancelWaivedFinePayment(orderId) {
+    if (!midtransKey || !orderId) return;
+    const res = await fetch(
+      MIDTRANS_STATUS_URL + "/" + encodeURIComponent(orderId) + "/cancel",
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: midtransAuth(midtransKey),
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    const code = String(data.status_code || res.status);
+    // 200 = dibatalkan; 404 = Midtrans belum mengenal order (metode belum dipilih).
+    if (code === "200" || code === "404") {
+      await syncOrder(orderId, {
+        official: { transaction_status: "cancel" },
+        failureReason: "fine_waived",
+      });
+      return;
+    }
+    await syncOrder(orderId);
+  }
+
   async function midtransWebhook(data) {
     requireMidtransKey();
     const orderId = String(data?.order_id || "");
@@ -775,6 +806,7 @@ export function createBackendActions({
   }
 
   return {
+    cancelWaivedFinePayment,
     createFineCheckout,
     deleteLabSafely,
     getAslabAttendanceAnalytics,

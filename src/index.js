@@ -799,6 +799,11 @@ const handlers = {
     removed: async (before, _staleAfter, id) => {
       const after = await freshDoc("fines", id);
       if (!after) return null;
+      if (after.status === "waived" && before.paymentOrderId) {
+        backendActions
+          .cancelWaivedFinePayment(before.paymentOrderId)
+          .catch((err) => console.error("[midtrans] cancel error", id, err));
+      }
       return { notices: fineWaivedEvents(before, after, id), source: after };
     },
   },
