@@ -29,6 +29,10 @@ const MIDTRANS_SNAP_URL =
   "https://app.sandbox.midtrans.com/snap/v1/transactions";
 const MIDTRANS_STATUS_URL = "https://api.sandbox.midtrans.com/v2";
 
+/** Webhook normal datang dalam hitungan detik; yang lebih lama dianggap hilang. */
+const PAYMENT_SWEEP_MIN_AGE_MS = 10 * 60_000;
+const PAYMENT_SWEEP_LIMIT = 50;
+
 const STATUS_BY_CODE = {
   unauthenticated: 401,
   "permission-denied": 403,
@@ -660,6 +664,30 @@ export function createBackendActions({
     return { ok: true, fineStatus: after.get("status") };
   }
 
+  /**
+   * Transaksi menunggu yang tidak menerima webhook (mis. tunnel mati) diperiksa
+   * ulang ke Midtrans. Order yang lebih muda dari batas tunggu dilewati.
+   */
+  async function sweepPendingPayments() {
+    if (!midtransKey) return 0;
+    const cutoff = new Date(Date.now() - PAYMENT_SWEEP_MIN_AGE_MS).toISOString();
+    const snap = await transactions
+      .where("status", "==", "pending")
+      .where("createdAt", "<", cutoff)
+      .orderBy("createdAt")
+      .limit(PAYMENT_SWEEP_LIMIT)
+      .get();
+    let changed = 0;
+    for (const doc of snap.docs) {
+      try {
+        if (await syncOrder(doc.id)) changed += 1;
+      } catch (error) {
+        console.error("[midtrans] sweep error", doc.id, error.message);
+      }
+    }
+    return changed;
+  }
+
   async function midtransWebhook(data) {
     requireMidtransKey();
     const orderId = String(data?.order_id || "");
@@ -754,6 +782,7 @@ export function createBackendActions({
     importLab,
     issueAttendanceQr,
     midtransWebhook,
+    sweepPendingPayments,
     syncFinePayment,
     resolveStudentByEmail,
     submitQrCheckIn,
